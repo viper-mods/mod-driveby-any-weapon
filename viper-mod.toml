@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "driveby-any-weapon"
+dll = "viper_driveby_any_weapon.dll"
+name = "Drive-By Any Weapon"
+description = "Shoot any weapon from inside any vehicle: rifles, shotguns, snipers, launchers, SMGs, pistols! v0.2.2 fixes R1/RB firing (DualSense and Xbox) by reading the game's in-vehicle shoot action, and holding the fire button now fires automatic weapons continuously. Fire button options (R1/RB + Left Click default, separate from R2 gas), raycast aim through the screen-center Scaleform reticle, reticle X/Y calibration, and a visible gun out the window."
+license = "GPL-3.0-or-later"
+abi = 2
