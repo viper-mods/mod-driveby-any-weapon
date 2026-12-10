@@ -57,7 +57,7 @@ use viper_rt::win32;
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.2";
+const MOD_VERSION: &str = "0.2.3";
 
 static RETICLE_GFX: &[u8] = include_bytes!("../movie/reticle.gfx");
 
@@ -1372,7 +1372,7 @@ impl DriveByMenu {
         ];
         Page::new(
             PAGE_MAIN,
-            format!("Drive-By Any Weapon v{MOD_VERSION} ({cur_label})"),
+            "Drive-By Any Weapon",
             rows,
         )
     }
@@ -1456,7 +1456,7 @@ impl DriveByMenu {
         ];
         Page::new(
             PAGE_RETICLE_CAL,
-            format!("Reticle Calibration (X:{ox:+}px, Y:{oy:+}px)"),
+            "Reticle Calibration",
             rows,
         )
     }
