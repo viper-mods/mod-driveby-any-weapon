@@ -59,7 +59,7 @@ use viper_rt::win32;
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.5";
+const MOD_VERSION: &str = "0.2.6";
 
 static RETICLE_GFX: &[u8] = include_bytes!("../movie/reticle.gfx");
 
