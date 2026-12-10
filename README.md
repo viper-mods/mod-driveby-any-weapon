@@ -26,3 +26,7 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Troubleshooting
+
+The mod logs to `mods/viper-driveby-any-weapon.log`. For a closer look at which game controls a button drives, put `probe_controls = true` under `[mod]` in the mod's toml: it logs every change of the held controls (off by default).

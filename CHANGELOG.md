@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.5
+
+- **Fix: R2 (the accelerator) no longer fires the gun when the fire button is R1.** In a car the
+  game reports R2 / RT as two actions at once: accelerate and a second "passenger attack" action.
+  The R1 check counted that second action as R1, so pressing the gas shot the gun. Now that
+  action only counts while the gas is not pressed, and the same goes for L1 against L2 (brake).
+  R1 while holding R2 still shoots, and holding R1 still fires automatic weapons.
+- The log (`mods/viper-driveby-any-weapon.log`) now has a line each time the buttons the fire
+  check reads change: which game actions were seen and whether that fires.
+- Built on VIper 8711262f.
 ## v0.2.4
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

@@ -36,6 +36,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+mod probe;
+
 use viper::controls::{self, Control};
 use viper::facial::SkeletonBufferView;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
@@ -57,7 +59,7 @@ use viper_rt::win32;
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.4";
+const MOD_VERSION: &str = "0.2.5";
 
 static RETICLE_GFX: &[u8] = include_bytes!("../movie/reticle.gfx");
 
@@ -86,6 +88,86 @@ const CTRL_VEH_AIM: Control = Control::named("INPUT_VEH_AIM");
 const CTRL_VEH_PASSENGER_AIM: Control = Control::named("INPUT_VEH_PASSENGER_AIM");
 const CTRL_FRONTEND_RB: Control = Control::named("INPUT_FRONTEND_RB");
 const CTRL_FRONTEND_LB: Control = Control::named("INPUT_FRONTEND_LB");
+const CTRL_VEH_BRAKE: Control = Control::named("INPUT_VEH_BRAKE");
+
+/// What the fire check read this tick.
+struct FireSeen {
+    veh_attack: bool,
+    passenger_attack: bool,
+    gun_trigger: bool,
+    frontend_rb: bool,
+    pad_rb: bool,
+    /// R2/RT (or W): the gas pedal.
+    accelerate: bool,
+    veh_aim: bool,
+    passenger_aim: bool,
+    frontend_lb: bool,
+    pad_lb: bool,
+    /// L2/LT (or S): brake / reverse.
+    brake: bool,
+    lmb: bool,
+}
+
+impl FireSeen {
+    fn bits(&self) -> u32 {
+        [
+            self.veh_attack,
+            self.passenger_attack,
+            self.gun_trigger,
+            self.frontend_rb,
+            self.pad_rb,
+            self.accelerate,
+            self.veh_aim,
+            self.passenger_aim,
+            self.frontend_lb,
+            self.pad_lb,
+            self.brake,
+            self.lmb,
+        ]
+        .iter()
+        .enumerate()
+        .fold(0, |m, (i, &b)| m | ((b as u32) << i))
+    }
+
+    fn describe(&self) -> String {
+        let names = [
+            "VEH_ATTACK(R1)",
+            "VEH_PASSENGER_ATTACK",
+            "VEH_GUN_TRIGGER",
+            "FRONTEND_RB",
+            "xinput_RB",
+            "VEH_ACCELERATE(R2)",
+            "VEH_AIM(L1)",
+            "VEH_PASSENGER_AIM",
+            "FRONTEND_LB",
+            "xinput_LB",
+            "VEH_BRAKE(L2)",
+            "left_click",
+        ];
+        let bits = self.bits();
+        let mut out = String::new();
+        for (i, n) in names.iter().enumerate() {
+            if bits & (1 << i) != 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(n);
+            }
+        }
+        out
+    }
+}
+
+/// R1 / RB. `VEH_PASSENGER_ATTACK` and `VEH_GUN_TRIGGER` count only while the gas pedal is up:
+/// R2 drives `VEH_PASSENGER_ATTACK` together with `VEH_ACCELERATE`, and R2 must never fire here.
+fn r1_down(s: &FireSeen) -> bool {
+    s.veh_attack || s.frontend_rb || s.pad_rb || (!s.accelerate && (s.passenger_attack || s.gun_trigger))
+}
+
+/// L1 / LB. `VEH_PASSENGER_AIM` counts only while the brake is up (L2 drives both).
+fn l1_down(s: &FireSeen) -> bool {
+    s.veh_aim || s.frontend_lb || s.pad_lb || (!s.brake && s.passenger_aim)
+}
 
 const VK_LBUTTON: i32 = 0x01;
 
@@ -501,6 +583,8 @@ struct State {
     /// Last time (ms) the selected fire button read as down (see [`State::is_fire_held`]).
     fire_last_down_ms: u64,
     fire_latched: bool,
+    /// Last [`FireSeen::bits`] logged.
+    fire_seen_sig: core::cell::Cell<u32>,
     /// Shots in the current hold, for a one-time "automatic fire works" log line.
     burst_shots: u32,
     logged_auto_burst: bool,
@@ -540,6 +624,7 @@ impl State {
             menu_open: false,
             logged_first_shot: false,
             fire_last_down_ms: 0,
+            fire_seen_sig: core::cell::Cell::new(0),
             fire_latched: false,
             burst_shots: 0,
             logged_auto_burst: false,
@@ -1012,43 +1097,65 @@ impl State {
 
     /// Whether the selected fire button is down right now.
     ///
-    /// In a vehicle GTA VI binds R1/RB to the drive-by shoot actions (`INPUT_VEH_ATTACK` family)
-    /// and L1/LB to `INPUT_VEH_AIM`; `INPUT_FRONTEND_RB/LB` are the menu tab actions and don't
-    /// reliably read as held in a vehicle, so R1 never fired. Each button is read through the
-    /// in-vehicle actions, the frontend actions, and the raw pad (XInput plus raw buttons other
-    /// VIper mods publish), so a DualSense (which reaches the game as a pad through the runtime)
-    /// and an Xbox pad behave the same.
+    /// Measured on a pad that reaches the game through the runtime (as a native DualSense does,
+    /// which never shows up in XInput), driver seat: R1/RB = `INPUT_VEH_ATTACK`, L1/LB =
+    /// `INPUT_VEH_AIM`, R2/RT = `INPUT_VEH_ACCELERATE` + `INPUT_VEH_PASSENGER_ATTACK`, L2/LT =
+    /// `INPUT_VEH_BRAKE` + `INPUT_VEH_PASSENGER_AIM`. Up to 0.2.4 R1 also counted
+    /// `VEH_PASSENGER_ATTACK`, so the accelerator fired the gun in the R1 modes. The "passenger"
+    /// actions now count only while the matching pedal action is up (see [`r1_down`]).
     fn fire_button_down(&self, g: &Game<'_>) -> bool {
         let lmb = win32::focused_window().is_some() && win32::async_key_down(VK_LBUTTON);
         let pad = viper::pad::read_game_pad(sys::now_ms());
-        let rb = controls::pressed(g, CTRL_VEH_ATTACK)
-            || controls::pressed(g, CTRL_VEH_PASSENGER_ATTACK)
-            || controls::pressed(g, CTRL_VEH_GUN_TRIGGER)
-            || controls::pressed(g, CTRL_FRONTEND_RB)
-            || pad.is_button_down(viper::PadButton::Rb);
-        let lb = controls::pressed(g, CTRL_VEH_AIM)
-            || controls::pressed(g, CTRL_VEH_PASSENGER_AIM)
-            || controls::pressed(g, CTRL_FRONTEND_LB)
-            || pad.is_button_down(viper::PadButton::Lb);
-
-        match self.fire_button_idx % FIRE_BUTTON_LABELS.len() {
-            // 0: R1 / RB + Left Click (default — never fights R2/RT gas pedal!)
-            0 => rb || lmb,
+        let seen = FireSeen {
+            veh_attack: controls::pressed(g, CTRL_VEH_ATTACK),
+            passenger_attack: controls::pressed(g, CTRL_VEH_PASSENGER_ATTACK),
+            gun_trigger: controls::pressed(g, CTRL_VEH_GUN_TRIGGER),
+            frontend_rb: controls::pressed(g, CTRL_FRONTEND_RB),
+            pad_rb: pad.is_button_down(viper::PadButton::Rb),
+            accelerate: controls::pressed(g, controls::VEH_ACCELERATE)
+                || controls::value(g, controls::VEH_ACCELERATE) > 0.05,
+            veh_aim: controls::pressed(g, CTRL_VEH_AIM),
+            passenger_aim: controls::pressed(g, CTRL_VEH_PASSENGER_AIM),
+            frontend_lb: controls::pressed(g, CTRL_FRONTEND_LB),
+            pad_lb: pad.is_button_down(viper::PadButton::Lb),
+            brake: controls::pressed(g, CTRL_VEH_BRAKE)
+                || controls::value(g, CTRL_VEH_BRAKE) > 0.05,
+            lmb,
+        };
+        let idx = self.fire_button_idx % FIRE_BUTTON_LABELS.len();
+        let down = match idx {
+            // 0: R1 / RB + Left Click (default: never fights the R2/RT gas pedal)
+            0 => r1_down(&seen) || lmb,
             // 1: L1 / LB + Left Click
-            1 => lb || lmb,
+            1 => l1_down(&seen) || lmb,
             // 2: R1 / RB Only
-            2 => rb,
+            2 => r1_down(&seen),
             // 3: L1 / LB Only
-            3 => lb,
+            3 => l1_down(&seen),
             // 4: Game Default (Attack)
             _ => {
-                controls::pressed(g, CTRL_VEH_ATTACK)
-                    || controls::pressed(g, CTRL_VEH_PASSENGER_ATTACK)
-                    || controls::pressed(g, CTRL_VEH_GUN_TRIGGER)
+                seen.veh_attack
+                    || seen.passenger_attack
+                    || seen.gun_trigger
                     || controls::pressed(g, CTRL_VEH_ATTACK2)
                     || controls::pressed(g, controls::ATTACK)
             }
+        };
+        // One line per change of what the fire check sees (press and release), so a log shows
+        // which game action a button drove and whether it fired.
+        let sig = seen.bits();
+        if sig != self.fire_seen_sig.get() {
+            self.fire_seen_sig.set(sig);
+            if sig != 0 {
+                viper::log!(
+                    "driveby-any-weapon v{MOD_VERSION}: buttons seen ({}) -> {} (fire button {})",
+                    seen.describe(),
+                    if down { "fire" } else { "no fire" },
+                    FIRE_BUTTON_LABELS[idx]
+                );
+            }
         }
+        down
     }
 
     /// Whether the fire button is held, with a short release hold-over: the game's action reads
@@ -1776,6 +1883,7 @@ impl MenuHandler for DriveByMenu {
 
 fn register(m: &mut Mod) {
     let state = Rc::new(RefCell::new(State::new()));
+    let probe_on = m.setting_bool("probe_controls").unwrap_or(false);
 
     let s_start = Rc::clone(&state);
     m.on_start(move |g| {
@@ -1829,6 +1937,13 @@ fn register(m: &mut Mod) {
             }
             st.reticle_dirty = true;
             st.natives.ensure();
+        }
+        if probe_on {
+            let mut p = probe::Probe::new();
+            g.every(16, move |g| {
+                p.tick(g);
+                Ok(Flow::Continue)
+            });
         }
         let s_tick = Rc::clone(&s_start);
         g.every(20, move |g| {

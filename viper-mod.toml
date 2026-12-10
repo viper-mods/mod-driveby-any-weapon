@@ -2,6 +2,6 @@
 id = "driveby-any-weapon"
 dll = "viper_driveby_any_weapon.dll"
 name = "Drive-By Any Weapon"
-description = "Shoot any weapon from inside any vehicle: rifles, shotguns, snipers, launchers, SMGs, pistols! v0.2.2 fixes R1/RB firing (DualSense and Xbox) by reading the game's in-vehicle shoot action, and holding the fire button now fires automatic weapons continuously. Fire button options (R1/RB + Left Click default, separate from R2 gas), raycast aim through the screen-center Scaleform reticle, reticle X/Y calibration, and a visible gun out the window."
+description = "Shoot any weapon from inside any vehicle: rifles, shotguns, snipers, launchers, SMGs, pistols! R1/RB fires from the car on DualSense and Xbox, R2/RT (the accelerator) never fires in the R1 modes (fixed in v0.2.5), and holding the fire button fires automatic weapons continuously. Fire button options (R1/RB + Left Click default, separate from R2 gas), raycast aim through the screen-center Scaleform reticle, reticle X/Y calibration, and a visible gun out the window."
 license = "GPL-3.0-or-later"
 abi = 2
