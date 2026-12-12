@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.0
+
+- **Fixed: the gun now shows in Jason's hand, and no more middle finger.** The game only lets you
+  hold a gun in a car if it has drive-by animations for it (pistols do, an assault rifle doesn't).
+  For any other gun it put the weapon away when you got in, so the drive-by button only played the
+  empty-handed gesture (the middle finger), and the mod fired invisible extra bullets from the
+  window; its 3D gun out of the window never appeared. Now the mod lends the pistol's drive-by
+  animation to every gun, for you only and only in a vehicle: the gun stays in your hand, and the
+  game's own drive-by aims and fires it, with its own ammo and damage. NPCs and on-foot animations
+  are unchanged.
+- Aim or shoot from a car with empty hands to draw your drive-by weapon (the one picked in the
+  menu, else the gun you got in with). Getting in with a gun out keeps it out.
+- Removed what the game now does itself: the mod's own bullets, the window gun prop, and the
+  Fire Button, Fire Rate, Bullet Damage, Infinite Ammo and Show Gun Out Window settings. Shoot
+  with the game's drive-by button (as the driver: R1 / RB aims and fires, L1 / LB only aims).
+- The reticle and its settings stay.
+
 ## v0.2.9
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,

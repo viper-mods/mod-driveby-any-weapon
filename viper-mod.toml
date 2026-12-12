@@ -2,6 +2,6 @@
 id = "driveby-any-weapon"
 dll = "viper_driveby_any_weapon.dll"
 name = "Drive-By Any Weapon"
-description = "Shoot any weapon from inside any vehicle: rifles, shotguns, snipers, launchers, SMGs, pistols! R1/RB fires from the car on DualSense and Xbox, R2/RT (the accelerator) never fires in the R1 modes (fixed in v0.2.5), and holding the fire button fires automatic weapons continuously. Fire button options (R1/RB + Left Click default, separate from R2 gas), raycast aim through the screen-center Scaleform reticle, reticle X/Y calibration, and a visible gun out the window."
+description = "The game's own drive-by with any gun: rifles, shotguns, snipers, launchers, SMGs and pistols. The gun stays in your hand in the car and the game aims and fires it (its own ammo and damage), using the pistol drive-by animation for guns the game has none for, instead of the empty-handed middle finger. Aim or shoot from a car with empty hands to draw your drive-by weapon (picked in the menu, else the gun you got in with). Optional screen-centre reticle (size, style, color, X/Y calibration)."
 license = "GPL-3.0-or-later"
 abi = 2

@@ -1,6 +1,6 @@
 # Drive-By Any Weapon
 
-Drive-By Any Weapon: equip and fire any weapon from inside any vehicle, with a customizable bigger aim reticle and a visible 3D gun shooting out the car window.
+Drive-By Any Weapon: the game's own drive-by with any gun. The game lets a seated player hold only guns it has drive-by animations for; this mod lends the pistol's drive-by animation to every other gun, for the player only, so the gun stays in your hand and the game's drive-by aims and fires it.
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.
