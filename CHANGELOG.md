@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.1
+
+- **Fixed: getting into a car empty-handed or after holding a tool (flashlight, binoculars, melee)
+  no longer locks out rifles, shotguns and snipers.** Previously the drive-by animation hook turned
+  itself off when your hands were empty or after holding a non-firearm, so pressing the drive-by
+  button or cycling weapons in a car could fall back to the empty-handed middle finger. Now
+  non-firearms never overwrite your remembered drive-by gun, the hook stays armed whenever your
+  hands are empty so the game's in-vehicle weapon wheel and weapon-cycle button work with every
+  firearm, and pressing aim/fire empty-handed falls back to your owned firearm.
+- Selecting a rifle/shotgun/sniper from the mod menu while already seated in a car now arms the
+  animation hook before drawing it so it appears in hand immediately.
+
 ## v0.3.0
 
 - **Fixed: the gun now shows in Jason's hand, and no more middle finger.** The game only lets you

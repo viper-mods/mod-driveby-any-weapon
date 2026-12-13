@@ -35,7 +35,7 @@ use viper_rt::ui;
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.3.0";
+const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static RETICLE_GFX: &[u8] = include_bytes!("../movie/reticle.gfx");
 
@@ -216,6 +216,9 @@ impl State {
         self.selected_weapon = Some(w);
         let _ = g.store().set("driveby.weapon_hash", w.hash() as i64);
         if let Ok(me) = g.player() {
+            if self.enabled && self.is_firearm(g, &me, w) {
+                hook::set_player(me.entity().address(), true);
+            }
             if me.has_weapon(w).unwrap_or(false) {
                 let _ = me.select_weapon(w);
             }
@@ -339,18 +342,43 @@ impl State {
         !thrown && me.ammo_type(w).ok().flatten().is_some()
     }
 
-    /// The menu's pick, if the player has it.
-    fn selected_owned(&self, me: &Ped<'_>) -> Option<Weapon> {
-        self.selected_weapon
-            .filter(|&w| Self::is_real_weapon(w) && me.has_weapon(w).unwrap_or(false))
+    /// The menu's pick, if the player owns it and it is a firearm.
+    fn selected_owned(&mut self, g: &Game<'_>, me: &Ped<'_>) -> Option<Weapon> {
+        let w = self.selected_weapon?;
+        (Self::is_real_weapon(w) && me.has_weapon(w).unwrap_or(false) && self.is_firearm(g, me, w))
+            .then_some(w)
     }
 
-    /// The weapon to draw for a drive-by: the menu's pick, else the gun held when getting in,
-    /// else the last gun held.
-    fn driveby_weapon(&self, me: &Ped<'_>) -> Option<Weapon> {
-        self.selected_owned(me)
-            .or(self.held_on_foot)
-            .or(self.last_held_weapon.filter(|&w| me.has_weapon(w).unwrap_or(false)))
+    /// First firearm the player owns in inventory (fallback when entering a car unarmed or after
+    /// holding a non-firearm tool like a flashlight or binoculars).
+    fn first_owned_firearm(&mut self, g: &Game<'_>, me: &Ped<'_>) -> Option<Weapon> {
+        self.ensure_catalog(g);
+        let mut fallback = None;
+        for i in 0..self.catalog.len() {
+            let w = self.catalog[i].weapon;
+            if Self::is_real_weapon(w)
+                && me.has_weapon(w).unwrap_or(false)
+                && self.is_firearm(g, me, w)
+            {
+                fallback = Some(w);
+                break;
+            }
+        }
+        fallback
+    }
+
+    /// The weapon to draw for a drive-by: the menu's pick, else the firearm held when getting in,
+    /// else the last firearm held, else the first owned firearm in inventory.
+    fn driveby_weapon(&mut self, g: &Game<'_>, me: &Ped<'_>) -> Option<Weapon> {
+        let selected = self.selected_owned(g, me);
+        let held_foot = self
+            .held_on_foot
+            .filter(|&w| me.has_weapon(w).unwrap_or(false) && self.is_firearm(g, me, w));
+        let last_held = self
+            .last_held_weapon
+            .filter(|&w| me.has_weapon(w).unwrap_or(false) && self.is_firearm(g, me, w));
+        pick_driveby_weapon(selected, held_foot, last_held)
+            .or_else(|| self.first_owned_firearm(g, me))
     }
 
     fn driveby_button_down(g: &Game<'_>, driver: bool) -> bool {
@@ -369,22 +397,29 @@ impl State {
             return;
         };
         let held = me.weapon_in_hand().ok().flatten().filter(|&w| Self::is_real_weapon(w));
-        if held.is_some() {
-            self.last_held_weapon = held;
+        let held_is_firearm = held.map(|w| self.is_firearm(g, &me, w));
+        // Only remember firearms so non-firearms (flashlight, binoculars, bat, grenade) never
+        // overwrite the player's drive-by gun.
+        if let (Some(w), Some(true)) = (held, held_is_firearm) {
+            self.last_held_weapon = Some(w);
         }
 
         let alive = me.death_state().ok() == Some(DeathState::Alive);
         let cutscene = g.cutscene_active();
-        // Borrowing pistol animations is for guns only: a bat or a grenade keeps the game's rules.
-        let candidate = held.or_else(|| self.driveby_weapon(&me));
-        let gun = candidate.is_some_and(|w| self.is_firearm(g, &me, w));
-        hook::set_player(me.entity().address(), self.enabled && alive && gun);
+        // Keep the pistol-clip borrow hook armed whenever empty-handed or holding a firearm so the
+        // game's own in-vehicle weapon wheel / cycle button can select rifles, shotguns and snipers
+        // too; only disable it while actively holding a non-firearm (melee / thrown / tool).
+        let allow_borrow = should_enable_borrow_hook(self.enabled, alive, held_is_firearm);
+        hook::set_player(me.entity().address(), allow_borrow);
 
         let veh = me.vehicle().ok().flatten();
         let in_vehicle = veh.is_some();
         let Some(veh) = veh.filter(|_| self.enabled && alive && !cutscene) else {
             if !in_vehicle {
-                self.held_on_foot = held;
+                self.held_on_foot = match (held, held_is_firearm) {
+                    (Some(w), Some(true)) => Some(w),
+                    _ => None,
+                };
             }
             if self.was_in_vehicle {
                 self.was_in_vehicle = false;
@@ -400,7 +435,7 @@ impl State {
             // Getting in with a gun out (the game puts away any gun without drive-by animations
             // for the seat) or with a drive-by weapon picked in the menu: draw it. Otherwise empty
             // hands stay empty until the drive-by button is pressed.
-            if self.held_on_foot.is_some() || self.selected_owned(&me).is_some() {
+            if self.held_on_foot.is_some() || self.selected_owned(g, &me).is_some() {
                 self.draw_until_ms = now + DRAW_WINDOW_MS;
             }
         }
@@ -416,7 +451,7 @@ impl State {
             }
             if now < self.draw_until_ms && now.saturating_sub(self.last_draw_try_ms) >= DRAW_RETRY_MS {
                 self.last_draw_try_ms = now;
-                if let Some(w) = self.driveby_weapon(&me) {
+                if let Some(w) = self.driveby_weapon(g, &me) {
                     let _ = me.select_weapon(w);
                 }
             }
@@ -910,4 +945,82 @@ fn register(m: &mut Mod) {
 
     let s_menu = Rc::clone(&state);
     m.mod_menu(DriveByMenu { state: s_menu });
+}
+
+/// Pure decision for whether the drive-by animation borrow hook should be enabled:
+/// - Must be enabled and alive.
+/// - `held_is_firearm = None` (empty hands): `true`, so the game's own in-vehicle weapon wheel /
+///   cycle button and `select_weapon` can draw rifles, shotguns and snipers into the player's hand.
+/// - `held_is_firearm = Some(true)`: `true`.
+/// - `held_is_firearm = Some(false)` (melee / thrown / tool): `false`, preserving native rules.
+pub const fn should_enable_borrow_hook(
+    enabled: bool,
+    alive: bool,
+    held_is_firearm: Option<bool>,
+) -> bool {
+    if !enabled || !alive {
+        return false;
+    }
+    match held_is_firearm {
+        Some(false) => false,
+        Some(true) | None => true,
+    }
+}
+
+/// Pure priority selection for the drive-by weapon to draw when the hand is empty.
+pub fn pick_driveby_weapon(
+    selected_owned: Option<Weapon>,
+    held_on_foot: Option<Weapon>,
+    last_held_firearm: Option<Weapon>,
+) -> Option<Weapon> {
+    selected_owned.or(held_on_foot).or(last_held_firearm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrow_hook_stays_armed_when_empty_handed_or_holding_firearm() {
+        // Empty hands in a car must keep the hook armed so cycling weapons or drawing a rifle works.
+        assert!(should_enable_borrow_hook(true, true, None));
+        // Holding a firearm keeps it armed.
+        assert!(should_enable_borrow_hook(true, true, Some(true)));
+        // Holding a non-firearm (melee/thrown/tool) keeps the game's native rules.
+        assert!(!should_enable_borrow_hook(true, true, Some(false)));
+        // Disabled or dead always turns it off.
+        assert!(!should_enable_borrow_hook(false, true, None));
+        assert!(!should_enable_borrow_hook(false, true, Some(true)));
+        assert!(!should_enable_borrow_hook(true, false, None));
+        assert!(!should_enable_borrow_hook(true, false, Some(true)));
+    }
+
+    #[test]
+    fn driveby_weapon_priority_prefers_menu_then_foot_then_last_firearm() {
+        let rifle = Weapon::from_hash(0xa13b_cf8e);
+        let pistol = Weapon::from_hash(0x7f02_43fe);
+        let shotgun = Weapon::from_hash(0x1234_5678);
+
+        assert_eq!(
+            pick_driveby_weapon(Some(shotgun), Some(rifle), Some(pistol)),
+            Some(shotgun)
+        );
+        assert_eq!(
+            pick_driveby_weapon(None, Some(rifle), Some(pistol)),
+            Some(rifle)
+        );
+        assert_eq!(
+            pick_driveby_weapon(None, None, Some(pistol)),
+            Some(pistol)
+        );
+        assert_eq!(pick_driveby_weapon(None, None, None), None);
+    }
+
+    #[test]
+    fn is_real_weapon_rejects_unarmed_hands_and_zero() {
+        assert!(!State::is_real_weapon(UNARMED));
+        assert!(!State::is_real_weapon(HANDS));
+        assert!(!State::is_real_weapon(Weapon::from_hash(0)));
+        assert!(State::is_real_weapon(Weapon::from_hash(0xa13b_cf8e)));
+    }
 }
