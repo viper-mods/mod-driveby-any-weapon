@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.2-beta.2
+
+- **Fixed: shooting ANY weapon (pistols, SMGs/uzis, sawed-off shotguns, rifles, snipers) from
+  motorcycles and bikes.** In `v0.3.2-beta.1`, overriding `DriveBy_HasSeatClips` allowed equipping
+  firearms on bikes, but on bike seats without native drive-by clipsets in the clip database
+  (`0xCDF20891`), `Ped_HasUsableDriveByGun` (`0x14158F000`) and `TaskAimGunVehicleDriveBy` still
+  refused to fire — even for pistols and uzis. Now, while keeping the game's own native drive-by
+  100% primary on every seat that supports it (cars, etc.), when a seat/bike rejects native
+  drive-by clips and native firing does not trigger, holding the drive-by fire button (RB/R1/LMB
+  for driver, or passenger attack for passengers; never RT/R2 gas) seamlessly fires the held
+  weapon's real bullets (`SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY`, ignoring your bike)
+  using real ammo and weapon-appropriate fire rate and damage, with zero double-shots.
+
 ## v0.3.2-beta.1
 
 - **Fixed: shooting any weapon (including sawed-off shotguns, rifles and pistols) from motorcycles

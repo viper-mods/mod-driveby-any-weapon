@@ -34,7 +34,7 @@
 //!    untouched.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use viper_rt::engine::rd;
 use viper_rt::hooks;
@@ -79,6 +79,8 @@ static READY: AtomicBool = AtomicBool::new(false);
 static BORROWED: AtomicU32 = AtomicU32::new(0);
 /// `DriveBy_HasSeatClips` calls overridden to `1` on seats/bikes that rejected even the pistol set.
 static SEAT_OVERRIDES: AtomicU32 = AtomicU32::new(0);
+/// Timestamp (`sys::now_ms()`) of the most recent `seat_clips_hook` override for the current vehicle.
+static LAST_SEAT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
 /// Threads inside our own seat-clip check (its inner lookup must see the weapon's real key).
 static IN_CHECK: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
@@ -194,6 +196,22 @@ pub fn seat_overrides() -> u32 {
     SEAT_OVERRIDES.load(Ordering::Relaxed)
 }
 
+/// Timestamp (`sys::now_ms()`) of the last `seat_clips_hook` override, or `0` if none since reset.
+pub fn last_seat_override_ms() -> u64 {
+    LAST_SEAT_OVERRIDE_MS.load(Ordering::Acquire)
+}
+
+/// Clears the per-vehicle seat-override timestamp (called on vehicle exit or vehicle change).
+pub fn reset_seat_override() {
+    LAST_SEAT_OVERRIDE_MS.store(0, Ordering::Release);
+}
+
+/// Pure check: whether `seat_clips_hook` had to override `DriveBy_HasSeatClips` during the current
+/// vehicle session (indicating the seat/bike has no native drive-by clips even for pistols).
+pub(crate) const fn is_seat_override_active(last_override_ms: u64, entered_veh_ms: u64) -> bool {
+    last_override_ms != 0 && last_override_ms >= entered_veh_ms
+}
+
 fn in_vehicle(ped: usize) -> bool {
     // SAFETY: `ped` is the live player ped the game passed in; the accessor's bytes were checked.
     unsafe {
@@ -270,6 +288,7 @@ extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
         if !in_chk && key != 0 && in_vehicle(ped) {
             if should_override_seat_clips(enabled, ped_matches, key, in_chk, true, real) {
                 SEAT_OVERRIDES.fetch_add(1, Ordering::Relaxed);
+                LAST_SEAT_OVERRIDE_MS.store(sys::now_ms(), Ordering::Release);
                 return 1;
             }
         }
