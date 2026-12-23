@@ -1672,15 +1672,26 @@ mod tests {
 
     #[test]
     fn driveby_seat_entry_validation_and_borrowing_rules() {
-        // Valid driver-enabled drive-by info: non-null, driver-disable bit 0x40 clear, non-zero layout ID.
-        assert!(hook::is_valid_driver_driveby_info(0x1000, 0x00, 0xABCD));
-        assert!(hook::is_valid_driver_driveby_info(0x1000, 0xBF, 0xABCD));
-        // Null info, driver-disable bit 0x40 set, or zero layout ID: invalid.
-        assert!(!hook::is_valid_driver_driveby_info(0, 0x00, 0xABCD));
-        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x40, 0xABCD));
-        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x00, 0));
+        // Exact RAGE9 standard seat layout hash (`1470102216` == `0x579F_FAC8`, NOT `0x57A0_02C8`).
+        assert_eq!(hook::LAYOUT_HASH_STANDARD_SEAT, 1_470_102_216);
+        assert_eq!(hook::LAYOUT_HASH_STANDARD_SEAT, 0x579F_FAC8);
 
-        let std_hash = 0x57A0_02C8;
+        // Valid driver-enabled drive-by info: non-null, driver-disable bit 0x40 at +0x19 clear,
+        // TaskPlayerDriveBy abort flags (+0x18 & 0x0400_0008 != 0x08, +0x1A & 0x40 == 0) clear,
+        // non-zero layout ID, non-zero primary MoVE clipset hash.
+        assert!(hook::is_valid_driver_driveby_info(0x1000, 0x0000_0000, 0xABCD, 0x1234));
+        assert!(hook::is_valid_driver_driveby_info(0x1000, 0x0400_0008, 0xABCD, 0x1234));
+        assert!(hook::is_valid_driver_driveby_info(0x1000, 0x0000_BF00, 0xABCD, 0x1234));
+        // Invalid: null info, zero layout ID, zero clipset hash, driver-disable (+0x19 & 0x40),
+        // or either TaskPlayerDriveBy abort flag (+0x18 & 0x0400_0008 == 0x08, +0x1A & 0x40).
+        assert!(!hook::is_valid_driver_driveby_info(0, 0x0000_0000, 0xABCD, 0x1234));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0000_0000, 0, 0x1234));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0000_0000, 0xABCD, 0));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0000_4000, 0xABCD, 0x1234));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0000_0008, 0xABCD, 0x1234));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0040_0000, 0xABCD, 0x1234));
+
+        let std_hash = hook::LAYOUT_HASH_STANDARD_SEAT;
         let cached = 0x2000;
         // Bike with missing/driver-disabled entry borrows cached verified entry.
         assert!(hook::should_borrow_driveby_entry(
@@ -1693,6 +1704,10 @@ mod tests {
         // Normal car with valid entry and no force_borrow keeps its own entry untouched.
         assert!(!hook::should_borrow_driveby_entry(
             true, true, std_hash, true, cached, false, true
+        ));
+        // Wrong layout hash (including the old beta.3 typo 0x57A0_02C8) must never match.
+        assert!(!hook::should_borrow_driveby_entry(
+            true, true, 0x57A0_02C8, true, cached, true, false
         ));
         // No cached entry yet, NPC, disabled, wrong layout hash, or on foot: never borrow.
         assert!(!hook::should_borrow_driveby_entry(

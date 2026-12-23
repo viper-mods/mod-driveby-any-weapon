@@ -71,15 +71,36 @@ const SEAT_DRIVEBY_RVA: u32 = 0x051E_0D00;
 const SEAT_DRIVEBY_PROLOGUE: [u8; 16] = [
     0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xA9, 0x9C, 0x00, 0x00, 0x00,
 ];
-/// Standard seated vehicle drive-by layout hash (`1470102216`).
-const LAYOUT_HASH_STANDARD_SEAT: u32 = 0x57A0_02C8;
+/// Standard seated vehicle drive-by layout hash (`1470102216` = `0x579F_FAC8`, verified in
+/// `GetSeatDriveByEntry` `0x1451E0D57`, `GetSeatDriveByLayoutHash` `0x1450E1955`, and
+/// `TaskPlayerDriveBy` `0x140FE21B7`).
+pub(crate) const LAYOUT_HASH_STANDARD_SEAT: u32 = 0x579F_FAC8;
+/// `CVehicleMetadataMgr` layout table lookup helper (`0x1451E0DB0`), used to verify the
+/// `LAYOUT_MGR_RVA` / `LAYOUT_POOL_BASE_RVA` globals for cold-start bike bootstrapping.
+const LAYOUT_LOOKUP_RVA: u32 = 0x051E_0DB0;
+const LAYOUT_LOOKUP_SIG: [u8; 17] = [
+    0x56, 0x57, 0x85, 0xC9, 0x0F, 0x84, 0xBF, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x05, 0x47, 0xED,
+    0xE0, 0x04,
+];
+/// Global pointer to the seat drive-by layout manager (`0x149FEFB08`, loaded at `0x1451E0DBA`).
+const LAYOUT_MGR_RVA: u32 = 0x09FE_FB08;
+/// Global pool base for 32-bit layout table offsets (`0x14AB83EC0`, loaded at `0x1451E0DE9`).
+const LAYOUT_POOL_BASE_RVA: u32 = 0x0AB8_3EC0;
 /// Offset of `CVehicleDriveByInfo*` inside the entry returned by `sub_1451E0D00`.
 const ENTRY_INFO_OFFSET: usize = 0x10;
 /// Offset of the seat layout ID (`u32`) inside `CVehicleDriveByInfo`.
 const DRIVEBY_INFO_LAYOUT_ID_OFFSET: usize = 0x08;
-/// Offset of the seat drive-by flags (`u8`) inside `CVehicleDriveByInfo`; bit `0x40` = driver disabled.
-const DRIVEBY_INFO_FLAGS_OFFSET: usize = 0x19;
+/// Offset of the primary MoVE clipset hash (`u32`) inside `CVehicleDriveByInfo` (`0x140323FA2`).
+const DRIVEBY_INFO_CLIPSET_OFFSET: usize = 0x10;
+/// Offset of the `u32` seat drive-by flags inside `CVehicleDriveByInfo`:
+/// - `*(u32*)(info + 0x18) & 0x0400_0008 == 0x08` aborts `TaskPlayerDriveBy` (`0x140FE21CD`)
+/// - `*(u8*)(info + 0x19) & 0x40` disables driver drive-by (`0x141466F89`)
+/// - `*(u8*)(info + 0x1A) & 0x40` aborts `TaskPlayerDriveBy` (`0x140FE220A`)
+const DRIVEBY_INFO_FLAGS_U32_OFFSET: usize = 0x18;
 const DRIVEBY_INFO_DRIVER_DISABLE_BIT: u8 = 0x40;
+const DRIVEBY_INFO_TASK_BLOCK_MASK: u32 = 0x0400_0008;
+const DRIVEBY_INFO_TASK_BLOCK_VAL: u32 = 0x0000_0008;
+const DRIVEBY_INFO_TASK_BLOCK_B_BIT: u8 = 0x40;
 /// `PedComponent71* GetPedComponent71(u32 entityId)`: dword +0x10 bit 0x20 = seated in a vehicle,
 /// bit 0x800 = mounted seat (matching `sub_144E589B0` in game 1.0.2.1).
 const COMP71_RVA: u32 = 0x04DD_7540;
@@ -107,11 +128,16 @@ static BORROWED: AtomicU32 = AtomicU32::new(0);
 static SEAT_OVERRIDES: AtomicU32 = AtomicU32::new(0);
 /// Timestamp (`sys::now_ms()`) of the most recent `seat_clips_hook` override for the current vehicle.
 static LAST_SEAT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
-/// Most recent driver-enabled seat drive-by entry observed from `sub_1451E0D00` (promoted to
-/// `CACHED_DRIVEBY_ENTRY` only after `DriveBy_HasSeatClips` proves it has working drive-by clips).
+/// Most recent driver-enabled seat drive-by entry observed from `sub_1451E0D00`.
 static CANDIDATE_DRIVEBY_ENTRY: AtomicUsize = AtomicUsize::new(0);
-/// Verified, driver-enabled, clip-bearing `DriveBySeatEntry*` from static `vehiclelayouts.meta`.
+/// Driver-enabled, clip-bearing `DriveBySeatEntry*` from static `vehiclelayouts.meta`.
 static CACHED_DRIVEBY_ENTRY: AtomicUsize = AtomicUsize::new(0);
+/// Whether `CACHED_DRIVEBY_ENTRY` has been live-verified by `DriveBy_HasSeatClips` returning `1`.
+static CACHED_VERIFIED: AtomicBool = AtomicBool::new(false);
+/// Whether `LAYOUT_LOOKUP_RVA` (`0x1451E0DB0`) matched so `CVehicleMetadataMgr` scanning is safe.
+static LAYOUT_MGR_OK: AtomicBool = AtomicBool::new(false);
+/// Whether we already ran the one-shot `CVehicleMetadataMgr` scan for a verified entry.
+static METADATA_SCAN_DONE: AtomicBool = AtomicBool::new(false);
 /// Set for the current bike/vehicle session when its own seat entry failed `DriveBy_HasSeatClips`,
 /// instructing `seat_driveby_hook` to lend `CACHED_DRIVEBY_ENTRY` for real drive-by animations.
 static BORROW_DRIVEBY_INFO: AtomicBool = AtomicBool::new(false);
@@ -146,10 +172,24 @@ pub(crate) const fn should_borrow_pistol_key(
         && matches!(game_has_clips, Some(false))
 }
 
-/// Pure check: whether a `CVehicleDriveByInfo*` is non-null, driver-enabled (bit `0x40` clear),
-/// and has a non-zero layout ID.
-pub(crate) const fn is_valid_driver_driveby_info(info: usize, flags: u8, layout_id: u32) -> bool {
-    info != 0 && (flags & DRIVEBY_INFO_DRIVER_DISABLE_BIT) == 0 && layout_id != 0
+/// Pure check: whether a `CVehicleDriveByInfo*` is non-null, has a non-zero layout ID and primary
+/// MoVE clipset hash, allows driver drive-by (`+0x19 & 0x40 == 0`), and clears both
+/// `TaskPlayerDriveBy` abort flags (`+0x18 & 0x0400_0008 != 0x08` and `+0x1A & 0x40 == 0`).
+pub(crate) const fn is_valid_driver_driveby_info(
+    info: usize,
+    flags_u32: u32,
+    layout_id: u32,
+    clip_set_hash: u32,
+) -> bool {
+    let driver_disabled = ((flags_u32 >> 8) as u8 & DRIVEBY_INFO_DRIVER_DISABLE_BIT) != 0;
+    let task_blocked_a = (flags_u32 & DRIVEBY_INFO_TASK_BLOCK_MASK) == DRIVEBY_INFO_TASK_BLOCK_VAL;
+    let task_blocked_b = ((flags_u32 >> 16) as u8 & DRIVEBY_INFO_TASK_BLOCK_B_BIT) != 0;
+    info != 0
+        && layout_id != 0
+        && clip_set_hash != 0
+        && !driver_disabled
+        && !task_blocked_a
+        && !task_blocked_b
 }
 
 /// Pure decision for whether `seat_driveby_hook` should substitute the cached verified car/seat
@@ -186,10 +226,19 @@ pub(crate) const fn should_override_seat_clips(
     real_result == 0 && enabled && ped_matches && key != 0 && !in_check && in_vehicle
 }
 
+fn readable_range(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(r) = sys::query(addr) else {
+        return false;
+    };
+    r.readable() && addr.checked_add(len).is_some_and(|end| end <= r.base + r.size)
+}
+
 fn bytes_match(rva: u32, sig: &[u8]) -> bool {
     let addr = game_addr(rva);
-    let Some(r) = sys::query(addr) else { return false };
-    if !r.readable() || addr + sig.len() > r.base + r.size {
+    if !readable_range(addr, sig.len()) {
         return false;
     }
     // SAFETY: committed, readable, in range.
@@ -251,6 +300,10 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    LAYOUT_MGR_OK.store(
+        bytes_match(LAYOUT_LOOKUP_RVA, &LAYOUT_LOOKUP_SIG),
+        Ordering::Release,
+    );
     READY.store(true, Ordering::Release);
     match (seat_res, driveby_ok) {
         (Ok(Some(_)), true) => "installed (lookup + seat-clips + seat-driveby)",
@@ -355,18 +408,115 @@ extern "C" fn lookup_hook(out: *mut u32, ped: usize, info: usize, extra: usize) 
 }
 
 fn is_entry_valid_driver_info(entry: usize) -> bool {
-    if entry == 0 {
+    if !readable_range(entry, ENTRY_INFO_OFFSET + 8) {
         return false;
     }
-    // SAFETY: `entry` was returned by the game's `sub_1451E0D00` from static `vehiclelayouts.meta`.
+    // SAFETY: `entry` is readable and points into static `vehiclelayouts.meta`.
     let info = unsafe { rd::<usize>(entry + ENTRY_INFO_OFFSET) };
-    if info == 0 {
+    if !readable_range(info, DRIVEBY_INFO_FLAGS_U32_OFFSET + 4) {
         return false;
     }
-    // SAFETY: `info` is the seat's `CVehicleDriveByInfo*` inside static `vehiclelayouts.meta`.
-    let flags = unsafe { rd::<u8>(info + DRIVEBY_INFO_FLAGS_OFFSET) };
+    // SAFETY: `info` is readable `CVehicleDriveByInfo*` inside static `vehiclelayouts.meta`.
     let layout_id = unsafe { rd::<u32>(info + DRIVEBY_INFO_LAYOUT_ID_OFFSET) };
-    is_valid_driver_driveby_info(info, flags, layout_id)
+    let clip_set_hash = unsafe { rd::<u32>(info + DRIVEBY_INFO_CLIPSET_OFFSET) };
+    let flags_u32 = unsafe { rd::<u32>(info + DRIVEBY_INFO_FLAGS_U32_OFFSET) };
+    is_valid_driver_driveby_info(info, flags_u32, layout_id, clip_set_hash)
+}
+
+/// Visits valid driver-enabled `DriveBySeatEntry*` pointers in `CVehicleMetadataMgr` (matching
+/// `sub_1451E0DB0` + `sub_1451E0E80`), stopping as soon as `visitor` returns `true`.
+/// Enables cold-start bike drive-by animations even if the player never entered a car first.
+fn scan_metadata_driveby_entries<F: FnMut(usize) -> bool>(mut visitor: F) -> bool {
+    if !LAYOUT_MGR_OK.load(Ordering::Acquire) {
+        return false;
+    }
+    let mgr_slot = game_addr(LAYOUT_MGR_RVA);
+    let pool_slot = game_addr(LAYOUT_POOL_BASE_RVA);
+    if !readable_range(mgr_slot, 8) || !readable_range(pool_slot, 8) {
+        return false;
+    }
+    // SAFETY: `LAYOUT_LOOKUP_SIG` verified `0x1451E0DB0` loads these exact globals.
+    let mgr = unsafe { rd::<usize>(mgr_slot) };
+    let pool_base = unsafe { rd::<usize>(pool_slot) };
+    if !readable_range(mgr, 0x20) || pool_base == 0 {
+        return false;
+    }
+    // SAFETY: `mgr + 0x14` is `u32 count`, `mgr + 0x18` is `u32* offsets` (per `0x1451E0DD8`).
+    let count = unsafe { rd::<u32>(mgr + 0x14) } as usize;
+    let offsets = unsafe { rd::<usize>(mgr + 0x18) };
+    if count == 0 || count > 4096 || !readable_range(offsets, count * 4) {
+        return false;
+    }
+    let mut visited = 0usize;
+    for i in 0..count {
+        // SAFETY: `offsets + i*4` is within the verified readable range.
+        let off = unsafe { rd::<u32>(offsets + i * 4) };
+        if off == 0 {
+            continue;
+        }
+        let table = pool_base.wrapping_add(off as usize);
+        if !readable_range(table, 0x70) {
+            continue;
+        }
+        // `0x1451E0E6E`: active/loaded flag at `table + 0x19`.
+        let active = unsafe { rd::<u8>(table + 0x19) };
+        if active == 0 {
+            continue;
+        }
+        // `0x1451E0F6F`: default `DriveBySeatEntry*` at `table + 0x28`.
+        let default_entry = unsafe { rd::<usize>(table + 0x28) };
+        if is_entry_valid_driver_info(default_entry) {
+            visited += 1;
+            if visitor(default_entry) {
+                return true;
+            }
+            if visited >= 64 {
+                return false;
+            }
+        }
+        // `0x1451E0EA1`: seat-keyed `(u64, DriveBySeatEntry*)` pairs at `table + 0x60` (count `u16` at `+0x68`).
+        let pair_count = (unsafe { rd::<u16>(table + 0x68) } as usize).min(16);
+        let pairs = unsafe { rd::<usize>(table + 0x60) };
+        if pair_count > 0 && readable_range(pairs, pair_count * 16) {
+            for j in 0..pair_count {
+                let entry = unsafe { rd::<usize>(pairs + j * 16 + 8) };
+                if entry != default_entry && is_entry_valid_driver_info(entry) {
+                    visited += 1;
+                    if visitor(entry) {
+                        return true;
+                    }
+                    if visited >= 64 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns a cached `DriveBySeatEntry*`, bootstrapping from `CANDIDATE_DRIVEBY_ENTRY` or
+/// `CVehicleMetadataMgr` on cold start if needed.
+fn ensure_cached_driveby_entry() -> usize {
+    let cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    let cand = CANDIDATE_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    if cand != 0 {
+        let _ = CACHED_DRIVEBY_ENTRY.compare_exchange(0, cand, Ordering::AcqRel, Ordering::Relaxed);
+        return CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    }
+    let mut found = 0usize;
+    scan_metadata_driveby_entries(|entry| {
+        found = entry;
+        true
+    });
+    if found != 0 {
+        let _ = CACHED_DRIVEBY_ENTRY.compare_exchange(0, found, Ordering::AcqRel, Ordering::Relaxed);
+        return CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    }
+    0
 }
 
 extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) -> usize {
@@ -376,11 +526,10 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
     let real = original(ped, layout_hash, seat_info);
     let real_valid = is_entry_valid_driver_info(real);
 
-    // Record any driver-enabled standard-seat entry as a candidate; `seat_clips_hook` only
-    // promotes it to `CACHED_DRIVEBY_ENTRY` once `DriveBy_HasSeatClips` proves it has clips.
+    // Record any driver-enabled standard-seat entry observed from any ped (including ambient NPCs).
     if layout_hash == LAYOUT_HASH_STANDARD_SEAT
         && real_valid
-        && CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire) == 0
+        && !CACHED_VERIFIED.load(Ordering::Acquire)
     {
         CANDIDATE_DRIVEBY_ENTRY.store(real, Ordering::Release);
     }
@@ -388,9 +537,9 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
     let enabled = ENABLED.load(Ordering::Acquire);
     let ped_matches = ped != 0 && ped == PLAYER.load(Ordering::Acquire);
     if enabled && ped_matches && layout_hash == LAYOUT_HASH_STANDARD_SEAT {
-        let cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
         let force = BORROW_DRIVEBY_INFO.load(Ordering::Acquire);
-        if cached != 0 && (force || !real_valid) && in_vehicle(ped) {
+        if (force || !real_valid) && in_vehicle(ped) {
+            let cached = ensure_cached_driveby_entry();
             if should_borrow_driveby_entry(
                 enabled,
                 ped_matches,
@@ -416,17 +565,18 @@ extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
         unsafe { core::mem::transmute(ORIGINAL_SEAT_CLIPS.load(Ordering::Acquire)) };
     let real = original(ped, info);
     if real != 0 {
-        // This seat's `CVehicleDriveByInfo` just passed `DriveBy_HasSeatClips` natively: promote
-        // the candidate entry into the permanent verified cache so bikes can borrow it later.
-        if CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire) == 0 {
-            let cand = CANDIDATE_DRIVEBY_ENTRY.load(Ordering::Acquire);
-            if cand != 0 {
-                let _ = CACHED_DRIVEBY_ENTRY.compare_exchange(
-                    0,
-                    cand,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
+        // A seat's `CVehicleDriveByInfo` just passed `DriveBy_HasSeatClips` natively: mark the
+        // active or candidate entry as live-verified so bikes can reuse it immediately.
+        if !CACHED_VERIFIED.load(Ordering::Acquire) {
+            let active_cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+            if active_cached != 0 && ped == PLAYER.load(Ordering::Acquire) {
+                CACHED_VERIFIED.store(true, Ordering::Release);
+            } else {
+                let cand = CANDIDATE_DRIVEBY_ENTRY.load(Ordering::Acquire);
+                if cand != 0 {
+                    CACHED_DRIVEBY_ENTRY.store(cand, Ordering::Release);
+                    CACHED_VERIFIED.store(true, Ordering::Release);
+                }
             }
         }
         return real;
@@ -439,18 +589,47 @@ extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
         let key = unsafe { rd::<u32>(info + ANIM_KEY) };
         let in_chk = thread_in_check(tid);
         if !in_chk && key != 0 && in_vehicle(ped) {
-            // First try borrowing our verified car/seat `CVehicleDriveByInfo` so the game's own
-            // `TaskPlayerDriveBy` (191) can run natively with real aiming/shooting animations!
-            if CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire) != 0
-                && !BORROW_DRIVEBY_INFO.load(Ordering::Acquire)
-            {
+            // 1. If we already have a cached entry and haven't turned on forced borrowing for this
+            //    bike/seat yet, enable it and retry `DriveBy_HasSeatClips` natively once.
+            let cached = ensure_cached_driveby_entry();
+            if cached != 0 && !BORROW_DRIVEBY_INFO.load(Ordering::Acquire) {
                 BORROW_DRIVEBY_INFO.store(true, Ordering::Release);
                 let retry = original(ped, info);
                 if retry != 0 {
+                    CACHED_VERIFIED.store(true, Ordering::Release);
                     DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
                     return retry;
                 }
+                BORROW_DRIVEBY_INFO.store(false, Ordering::Release);
             }
+            // 2. If the first candidate didn't pass `DriveBy_HasSeatClips` (e.g. cold-start bike
+            //    picked a special/boat layout from `CVehicleMetadataMgr`), run a one-shot verified
+            //    scan over `CVehicleMetadataMgr` until RAGE9 itself confirms a clip-bearing entry.
+            if !CACHED_VERIFIED.load(Ordering::Acquire)
+                && !METADATA_SCAN_DONE.swap(true, Ordering::AcqRel)
+            {
+                let mut verified_entry = 0usize;
+                scan_metadata_driveby_entries(|entry| {
+                    CACHED_DRIVEBY_ENTRY.store(entry, Ordering::Release);
+                    BORROW_DRIVEBY_INFO.store(true, Ordering::Release);
+                    if original(ped, info) != 0 {
+                        verified_entry = entry;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if verified_entry != 0 {
+                    CACHED_DRIVEBY_ENTRY.store(verified_entry, Ordering::Release);
+                    CACHED_VERIFIED.store(true, Ordering::Release);
+                    BORROW_DRIVEBY_INFO.store(true, Ordering::Release);
+                    DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
+                    return 1;
+                }
+                CACHED_DRIVEBY_ENTRY.store(0, Ordering::Release);
+                BORROW_DRIVEBY_INFO.store(false, Ordering::Release);
+            }
+            // 3. Last-resort override: keep the gun in hand so the fallback shooter can fire.
             if should_override_seat_clips(enabled, ped_matches, key, in_chk, true, real) {
                 SEAT_OVERRIDES.fetch_add(1, Ordering::Relaxed);
                 LAST_SEAT_OVERRIDE_MS.store(sys::now_ms(), Ordering::Release);

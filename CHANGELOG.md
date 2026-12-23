@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.2-beta.4
+
+- **Fixed: missing aiming & shooting animations on bikes/motorcycles.**
+  - Fixed a critical hex constant typo in `seat_driveby_hook` (`LAYOUT_HASH_STANDARD_SEAT` was
+    `0x57A0_02C8` instead of the real RAGE9 hash `0x579F_FAC8` = `1470102216` used by
+    `GetSeatDriveByEntry`, `GetSeatDriveByLayoutHash`, and `TaskPlayerDriveBy`), which had
+    prevented `seat_driveby_hook` from ever matching or lending a verified drive-by layout on bikes
+    in `v0.3.2-beta.3`.
+  - Added cold-start `CVehicleMetadataMgr` bootstrapping (`0x1451E0DB0` signature-verified) with live
+    `DriveBy_HasSeatClips` verification so bikes get native aiming, shooting, recoil, and muzzle
+    flash animations immediately even if the player spawns onto a bike without ever entering a car
+    first.
+  - Tightened `CVehicleDriveByInfo` validation to also require a non-zero primary MoVE clipset hash
+    (`+0x10`) and clear both `TaskPlayerDriveBy` abort flags (`+0x18 & 0x0400_0008 != 0x08` and
+    `+0x1A & 0x40 == 0`).
+
 ## v0.3.2-beta.3
 
 - **Native bike drive-by aiming & shooting animations + true full-auto/buckshot feel:**
