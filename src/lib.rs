@@ -121,6 +121,8 @@ struct State {
     last_draw_try_ms: u64,
     /// Borrowed-animation count already logged.
     logged_borrowed: u32,
+    /// Seat-clip override count already logged (e.g. motorcycles/bikes).
+    logged_seat_overrides: u32,
     menu_open: bool,
     catalog: Vec<WeaponModel>,
     open_groups: Vec<String>,
@@ -148,6 +150,7 @@ impl State {
             draw_until_ms: 0,
             last_draw_try_ms: 0,
             logged_borrowed: 0,
+            logged_seat_overrides: 0,
             menu_open: false,
             catalog: Vec::new(),
             open_groups: Vec::new(),
@@ -466,6 +469,15 @@ impl State {
             self.ensure_catalog(g);
             viper::log!(
                 "driveby-any-weapon v{MOD_VERSION}: {} has no drive-by animations of its own here; using the pistol's",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let overrides = hook::seat_overrides();
+        if overrides > 0 && self.logged_seat_overrides == 0 {
+            self.logged_seat_overrides = overrides;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: seat/bike drive-by gate overridden for {}",
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
@@ -1022,5 +1034,150 @@ mod tests {
         assert!(!State::is_real_weapon(HANDS));
         assert!(!State::is_real_weapon(Weapon::from_hash(0)));
         assert!(State::is_real_weapon(Weapon::from_hash(0xa13b_cf8e)));
+    }
+
+    #[test]
+    fn in_vehicle_flags_accepts_seated_and_mounted_bike_flags() {
+        assert!(hook::is_in_vehicle_flags(0x20));
+        assert!(hook::is_in_vehicle_flags(0x800));
+        assert!(hook::is_in_vehicle_flags(0x820));
+        assert!(!hook::is_in_vehicle_flags(0));
+        assert!(!hook::is_in_vehicle_flags(0x10));
+    }
+
+    #[test]
+    fn borrow_pistol_key_only_when_native_seat_clips_missing() {
+        let sawnoff_key = 0x1234_5678;
+        let pistol_key = 0xDF1F_5308;
+
+        // Rifle / sawed-off shotgun without seat clips borrows pistol key.
+        assert!(hook::should_borrow_pistol_key(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            Some(false)
+        ));
+        // Already pistol key: no borrow needed.
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            true,
+            pistol_key,
+            false,
+            true,
+            Some(false)
+        ));
+        // Native clips exist: keep native clips.
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            Some(true)
+        ));
+        // Inside re-entrant check, on foot, NPC, or disabled: never borrow.
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            true,
+            sawnoff_key,
+            true,
+            true,
+            Some(false)
+        ));
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            false,
+            Some(false)
+        ));
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            false,
+            sawnoff_key,
+            false,
+            true,
+            Some(false)
+        ));
+        assert!(!hook::should_borrow_pistol_key(
+            false,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            Some(false)
+        ));
+    }
+
+    #[test]
+    fn seat_clips_override_enables_bike_driveby_for_firearms_only_for_player() {
+        let sawnoff_key = 0x1234_5678;
+        let pistol_key = 0xDF1F_5308;
+
+        // Bike/seat rejected even after pistol borrow (real_result == 0): override to allow drive-by.
+        assert!(hook::should_override_seat_clips(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            0
+        ));
+        assert!(hook::should_override_seat_clips(
+            true,
+            true,
+            pistol_key,
+            false,
+            true,
+            0
+        ));
+        // Already allowed natively (real_result != 0): no override.
+        assert!(!hook::should_override_seat_clips(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            1
+        ));
+        // Zero anim key, re-entrant check, on foot, NPC, or disabled: never override.
+        assert!(!hook::should_override_seat_clips(
+            true, true, 0, false, true, 0
+        ));
+        assert!(!hook::should_override_seat_clips(
+            true,
+            true,
+            sawnoff_key,
+            true,
+            true,
+            0
+        ));
+        assert!(!hook::should_override_seat_clips(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            false,
+            0
+        ));
+        assert!(!hook::should_override_seat_clips(
+            true,
+            false,
+            sawnoff_key,
+            false,
+            true,
+            0
+        ));
+        assert!(!hook::should_override_seat_clips(
+            false,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            0
+        ));
     }
 }

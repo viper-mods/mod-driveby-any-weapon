@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.2-beta.1
+
+- **Fixed: shooting any weapon (including sawed-off shotguns, rifles and pistols) from motorcycles
+  and bikes.** Previously, lending the pistol's animation key in `WeaponAnim_LookupSet` was not
+  enough on bikes and seats where `DriveBy_HasSeatClips` still rejected firearms via the seat's
+  driver-disable flag, seat weapon-set allowlist, or bike clip table. Added a paired detour on
+  `DriveBy_HasSeatClips` (local player in a vehicle/mount only, firearms only) and expanded the
+  in-vehicle check to cover both seated (`0x20`) and mounted (`0x800`) vehicle flags matching
+  `sub_144E589B0`.
+
 ## v0.3.1
 
 - **Fixed: getting into a car empty-handed or after holding a tool (flashlight, binoculars, melee)
