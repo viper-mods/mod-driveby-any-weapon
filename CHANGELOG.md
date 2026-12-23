@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.3.2-beta.3
+
+- **Native bike drive-by aiming & shooting animations + true full-auto/buckshot feel:**
+  - Added a detour on `GetSeatDriveByEntry` (`sub_1451E0D00`, inner helper behind
+    `GetSeatDriveByInfo` `0x1451E0CE0` and `GetSeatDriveByLayoutHash` `0x1450E18B0`) that caches a
+    verified, driver-enabled, clip-bearing `CVehicleDriveByInfo` entry from static
+    `vehiclelayouts.meta` memory and lends it to the seated/mounted player when a bike seat has no
+    drive-by info, disables driver drive-by, or fails `DriveBy_HasSeatClips`. This feeds the game's
+    own `TaskPlayerDriveBy` (191) and MoVE clipset resolver (`sub_143605AC0`) so bikes get real
+    aiming/shooting animations and native full-auto firing.
+  - Fixed a bug in fallback firing where weapon group names (`"Submachine Guns"`, `"Shotguns"`,
+    `"Assault Rifles"`, etc.) did not match VIper's actual catalog group strings (`"SMG"`,
+    `"Machine gun"`, `"Rifle"`, `"Shotgun"`, `"Pistol"`, `"Revolver"`, `"Sniper"`, `"Heavy"`),
+    which had caused SMGs, machine guns, rifles and shotguns to all fall through to the 200ms
+    single-bullet default (making every gun feel like a slow pistol).
+  - Tuned fallback firing for any bike/seat that still falls back: true full-auto cadence for SMGs
+    (75ms / ~800 RPM), machine guns (90ms), and rifles (105ms), 7-pellet conical buckshot spread
+    for shotguns (480ms, 1 shell consumed per blast), 100Hz tick loop (10ms), and snappy 40ms
+    override grace window (while keeping zero double-shots with native drive-by).
+
 ## v0.3.2-beta.2
 
 - **Fixed: shooting ANY weapon (pistols, SMGs/uzis, sawed-off shotguns, rifles, snipers) from
