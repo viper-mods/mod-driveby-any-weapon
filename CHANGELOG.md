@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.3.3-beta.11
+
+- **Fixed: Motorcycle (`vtype=7`) drive-by fire input mismatch (`0x14089F1C0(7) = 0xA3` vs car `0x128`) causing `IsPlayerFiringInVehicle` (`0x14089F280`) & `ChooseDriveByState` (`0x144AC7B60`) to see `0` while firing:**
+  - `v0.3.3-beta.10` telemetry (`cds=0/133, cdd=0/0, oh=0/100 why=0x11`) proved that `ChooseDriveByState`
+    (`0x144AC7B60`) ran 133 times on the motorcycle yet NEVER reached `CanDoDriveBy` (`cdd=0/0`),
+    and `why=0x11` (`0x10`) proved both `IsPlayerAimingInVehicle` (`0x14089E730`) and
+    `IsPlayerFiringInVehicle` (`0x14089F280`) returned `0` even while the player held Fire.
+  - Disassembly of `GetVehFireControl` (`0x14089F1C0`, table at `0x14619597C`) showed cars (`vtype=0`)
+    read control `0x128` (`INPUT_VEH_ATTACK`) whereas motorcycles (`vtype=7`) read control `0xA3`.
+  - Added a player-only, in-vehicle-only detour on `IsPlayerFiringInVehicle` (`0x14089F280`, 14-byte
+    verified prologue, zero RIP-relative bytes) and bridged the player's live in-vehicle firearm
+    aim/fire input into `IsPlayerFiringInVehicle` (20 callers including `CTaskAimGunVehicleDriveBy::WantsToFire`
+    `0x14179014B`), `ChooseDriveByState` (`0x144AC7B60`, transitioning `1 -> 2` -> `CTaskVehicleGun`),
+    and `UpdatePedVehWeaponFlag` (`0x141A6F630`).
+
 ## v0.3.3-beta.10
 
 - **Fixed: Hooked the actual vehicle `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`) & `CanDoDriveBy` (`0x144AC8A50`) instead of the mount-only (`+0x8E8`) task:**

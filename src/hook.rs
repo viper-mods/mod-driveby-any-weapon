@@ -224,6 +224,15 @@ const CAN_DO_DRIVEBY_RVA: u32 = 0x04AC_8A50;
 const CAN_DO_DRIVEBY_PROLOGUE: [u8; 15] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00,
 ];
+/// `IsPlayerFiringInVehicle(AimCtrl*, u8 checkBlock) -> u8` (`0x14089F280`, game 1.0.2.1):
+/// called by 20 sites including `CTaskAimGunVehicleDriveBy::WantsToFire` (`0x14179014B`) and
+/// `UpdatePedVehWeaponFlag` (`0x141A6F776`). On motorcycles (`vtype=7`), `0x14089F1C0(7)` reads
+/// control `0xA3` instead of car `0x128`, returning `0` while the player's drive-by fire button
+/// is held (`why=0x11`, `cds=0/133`).
+/// Clean 14-byte prologue with zero RIP-relative bytes (`0x14089F280..0x14089F28E`).
+const IS_PLAYER_FIRING_PROLOGUE: [u8; 14] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40,
+];
 /// Vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`),
 /// `GetSeatDriveByEntry` (`0x1451E0D00`), and `GetSeatDriveByLayoutHash` (`0x1450E18B0`):
 /// - `0x579F_FAC8` (`1470102216`): standard seated vehicle drive-by
@@ -302,9 +311,12 @@ static ORIGINAL_IS_TWO_HANDED: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CAN_USE_CLIPSET: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CHOOSE_DRIVEBY_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CAN_DO_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_IS_PLAYER_FIRING: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_VEH: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static PLAYER_AIM_INPUT: AtomicBool = AtomicBool::new(false);
+static PLAYER_FIRE_INPUT: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 /// Direct `sub_1451E0E80` call sites (`0x1446CF034`, `0x14360A691/991`, `0x1417A08ED`) that
 /// borrowed a verified `DriveBySeatEntry*` for the player's bike/vehicle.
@@ -342,6 +354,8 @@ static CHOOSE_STATE_CALLS: AtomicU32 = AtomicU32::new(0);
 /// `CTaskPlayerDriveBy::CanDoDriveBy` (`0x144AC8A50`) calls unblocked (`0 -> 1`) for player firearms.
 static CAN_DO_DRIVEBY_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
 static CAN_DO_DRIVEBY_CALLS: AtomicU32 = AtomicU32::new(0);
+/// `IsPlayerFiringInVehicle` (`0x14089F280`) calls bridged (`0 -> 1`) from player's live fire input on bikes.
+static FIRING_BRIDGED: AtomicU32 = AtomicU32::new(0);
 /// Raw call counters for player-in-vehicle diagnostics (`Ped_HasUsableDriveByGun`, `UpdatePedVehWeaponFlag`, `RequiresAimBeforeFire==1`).
 static USABLE_GUN_CALLS: AtomicU32 = AtomicU32::new(0);
 static VEH_WFLAG_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -821,6 +835,21 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: IS_PLAYER_FIRING_PROLOGUE is 14 bytes with no RIP-relative instructions; same ABI.
+    let is_firing_ok = bytes_match(PLAYER_AIMING_B_RVA, &IS_PLAYER_FIRING_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    PLAYER_AIMING_B_RVA,
+                    &IS_PLAYER_FIRING_PROLOGUE,
+                    is_player_firing_hook as *const c_void,
+                    Some(&ORIGINAL_IS_PLAYER_FIRING),
+                )
+            },
+            Ok(Some(_))
+        );
     // SAFETY: all 4 call sites verified to be `E8 rel32` targeting `0x1451E0E80` with
     // `(rcx = layoutTable, rdx = CVehicle*) -> DriveBySeatEntry*`.
     let table_calls = [
@@ -877,10 +906,11 @@ pub fn install() -> &'static str {
             && can_use_clipset_ok
             && choose_state_ok
             && can_do_driveby_ok
+            && is_firing_ok
             && guards_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 17-hook + 4-guard native car+bike drive-by anim pipeline)"
+            "installed (full 18-hook + 4-guard native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -903,6 +933,15 @@ pub fn set_player(ped: usize, enabled: bool) {
 /// O(1) zero-syscall check on direct `sub_1451E0E80` clipset-streamer calls.
 pub fn set_player_vehicle(veh: usize) {
     PLAYER_VEH.store(veh, Ordering::Release);
+}
+
+/// Updates the player's live drive-by aim/fire input state (only `true` while in a vehicle holding
+/// a firearm with the mod menu closed), bridging motorcycle (`vtype=7`) fire input into
+/// `IsPlayerFiringInVehicle` (`0x14089F280`), `ChooseDriveByState` (`0x144AC7B60`), and
+/// `UpdatePedVehWeaponFlag` (`0x141A6F630`).
+pub fn set_player_driveby_input(aim: bool, fire: bool) {
+    PLAYER_AIM_INPUT.store(aim, Ordering::Release);
+    PLAYER_FIRE_INPUT.store(fire, Ordering::Release);
 }
 
 pub fn table_driveby_borrowed() -> u32 {
@@ -1015,6 +1054,10 @@ pub fn choose_state_forced() -> u32 {
 
 pub fn can_do_driveby_unblocked() -> u32 {
     CAN_DO_DRIVEBY_UNBLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn firing_bridged() -> u32 {
+    FIRING_BRIDGED.load(Ordering::Relaxed)
 }
 
 pub fn raw_diag_counts() -> (u32, u32, u32, u32, u32, u32, u32) {
@@ -1767,7 +1810,11 @@ extern "C" fn update_ped_veh_weapon_flag_hook(ped: usize) {
             core::mem::transmute(game_addr(PLAYER_AIMING_A_RVA));
         let check_b: extern "C" fn(usize, u8) -> u8 =
             core::mem::transmute(game_addr(PLAYER_AIMING_B_RVA));
-        if check_a(aim_ctrl, 1, 1, 0, 1, 0) != 0 || check_b(aim_ctrl, 1) != 0 {
+        if PLAYER_AIM_INPUT.load(Ordering::Relaxed)
+            || PLAYER_FIRE_INPUT.load(Ordering::Relaxed)
+            || check_a(aim_ctrl, 1, 1, 0, 1, 0) != 0
+            || check_b(aim_ctrl, 1) != 0
+        {
             let flag_ptr = (c + 0x54F) as *mut u8;
             *flag_ptr |= 1;
             ONEHAND_FLAG_FORCED.fetch_add(1, Ordering::Relaxed);
@@ -1953,7 +2000,11 @@ extern "C" fn choose_driveby_state_hook(task: usize, ped: usize) -> i32 {
                         } else {
                             0
                         };
-                        if !is_canonical_user_ptr(aim_ctrl) {
+                        if PLAYER_AIM_INPUT.load(Ordering::Relaxed)
+                            || PLAYER_FIRE_INPUT.load(Ordering::Relaxed)
+                        {
+                            true
+                        } else if !is_canonical_user_ptr(aim_ctrl) {
                             false
                         } else {
                             let check_a: extern "C" fn(usize, u8, u8, u32, u8, u8) -> u8 =
@@ -2032,6 +2083,34 @@ extern "C" fn can_do_driveby_hook(task: usize, ped: usize, veh: usize) -> u8 {
     };
     if has_firearm {
         CAN_DO_DRIVEBY_UNBLOCKED.fetch_add(1, Ordering::Relaxed);
+        return 1;
+    }
+    0
+}
+
+/// Detour on `IsPlayerFiringInVehicle` (`0x14089F280`): on motorcycles (`vtype=7`),
+/// `GetVehFireControl` (`0x14089F1C0`) reads control `0xA3` instead of car `0x128`, returning `0`
+/// even while the player holds their drive-by fire button (`oh=0/100 why=0x11`, `cds=0/133`).
+/// Bridges the player's live in-vehicle firearm fire input (`PLAYER_FIRE_INPUT`) so all 20 callers
+/// (including `CTaskAimGunVehicleDriveBy::WantsToFire` `0x14179014B`) fire natively on bikes.
+extern "C" fn is_player_firing_hook(aim_ctrl: usize, check_block: u8) -> u8 {
+    // SAFETY: ORIGINAL_IS_PLAYER_FIRING is published before the entry is patched.
+    let original: extern "C" fn(usize, u8) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_IS_PLAYER_FIRING.load(Ordering::Relaxed)) };
+    let real = original(aim_ctrl, check_block);
+    if real != 0 {
+        return real;
+    }
+    if !ENABLED.load(Ordering::Relaxed)
+        || !PLAYER_FIRE_INPUT.load(Ordering::Relaxed)
+        || !is_canonical_user_ptr(aim_ctrl)
+    {
+        return 0;
+    }
+    // SAFETY: `aim_ctrl + 8` is `CPed*` (verified at `0x14089F29E`).
+    let ped = unsafe { rd::<usize>(aim_ctrl + 8) };
+    if ped != 0 && ped == PLAYER.load(Ordering::Relaxed) && in_vehicle(ped) {
+        FIRING_BRIDGED.fetch_add(1, Ordering::Relaxed);
         return 1;
     }
     0
