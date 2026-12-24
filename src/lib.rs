@@ -256,6 +256,8 @@ struct State {
     logged_can_start_unblocked: u32,
     /// `DriveByMoveBuilder` `*out_has_gun_anim = 1` overrides already logged.
     logged_move_gun_anim_forced: u32,
+    /// Direct `sub_1451E0E80` clipset-streamer borrows already logged.
+    logged_table_driveby_borrowed: u32,
     menu_open: bool,
     catalog: Vec<WeaponModel>,
     open_groups: Vec<String>,
@@ -303,6 +305,7 @@ impl State {
             logged_can_use_unblocked: 0,
             logged_can_start_unblocked: 0,
             logged_move_gun_anim_forced: 0,
+            logged_table_driveby_borrowed: 0,
             menu_open: false,
             catalog: Vec::new(),
             open_groups: Vec::new(),
@@ -659,6 +662,7 @@ impl State {
         self.fire_hold_start_ms = 0;
         self.last_fallback_shot_ms = 0;
         self.last_native_seen_at_ms = 0;
+        hook::set_player_vehicle(0);
         hook::reset_seat_override();
     }
 
@@ -704,6 +708,7 @@ impl State {
 
         let now = sys::now_ms();
         let veh_addr = veh.entity().address();
+        hook::set_player_vehicle(veh_addr);
         if !self.was_in_vehicle || self.last_veh_addr != veh_addr {
             hook::reset_seat_override();
             self.was_in_vehicle = true;
@@ -820,6 +825,15 @@ impl State {
             self.ensure_catalog(g);
             viper::log!(
                 "driveby-any-weapon v{MOD_VERSION}: DriveByMoveBuilder forced 1H gun anim flag for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let tbl_borrowed = hook::table_driveby_borrowed();
+        if tbl_borrowed > 0 && self.logged_table_driveby_borrowed == 0 {
+            self.logged_table_driveby_borrowed = tbl_borrowed;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: direct sub_1451E0E80 clipset streamer borrowed verified layout for {}",
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.3-beta.4
+
+- **Fixed: motorcycles / bikes keeping both hands glued to the handlebars (bypassed `GetSeatDriveByEntry`):**
+  - Disassembly of `0x1451E0E80` (`CVehicleDriveByLayout::LookupSeatEntry`) revealed 4 direct
+    call sites that bypassed our `GetSeatDriveByEntry` (`0x1451E0D00`) hook completely:
+    - `0x1446CF034`: `TaskPlayerDriveBy` drive-by clipset streamer (`0x1446CEEF0` -> `0x143677C10`)
+    - `0x14360A691` & `0x14360A991`: MoVE drive-by animation clipset loaders
+    - `0x1417A08ED`: pre-drive-by seat capability check (right above `CanStartDriveBy`)
+  - On cars, those 4 direct callers succeeded natively via the car's own layout table; on bikes
+    whose layout table returned `NULL` or a driver-disabled entry, all 4 callers aborted before
+    streaming or starting the drive-by MoVE clipset, leaving both hands locked on the handlebars.
+  - Redirected all 4 direct `call 0x1451E0E80` sites via `viper_rt::hooks::redirect_with_tail_jumps`
+    to an O(1) player-vehicle-scoped hook (`table_driveby_hook`, keyed on `PLAYER_VEH`) that lends
+    the verified `DriveBySeatEntry*` whenever the player's bike/seat entry is missing, driver-disabled,
+    or borrowed. Cars, NPCs, and on-foot behavior remain 100% untouched.
+
 ## v0.3.3-beta.3
 
 - **Fixed: native aiming & shooting animations on motorcycles / bikes (cars already working in `beta.2`):**

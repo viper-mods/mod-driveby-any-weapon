@@ -71,6 +71,13 @@ const SEAT_DRIVEBY_RVA: u32 = 0x051E_0D00;
 const SEAT_DRIVEBY_PROLOGUE: [u8; 16] = [
     0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xA9, 0x9C, 0x00, 0x00, 0x00,
 ];
+/// `DriveBySeatEntry* LookupSeatDriveByTable(void* layoutTable, CVehicle* veh)` (`0x1451E0E80`).
+/// Four direct `call rel32` sites bypass `GetSeatDriveByEntry` (`0x1451E0D00`):
+/// - `0x1417A08ED`: seat drive-by capability check
+/// - `0x14360A691` & `0x14360A991`: MoVE drive-by animation clipset loaders
+/// - `0x1446CF034`: `TaskPlayerDriveBy` clipset streamer (`0x1446CEEF0`)
+const TABLE_DRIVEBY_RVA: u32 = 0x051E_0E80;
+const TABLE_DRIVEBY_CALL_SITES: [u32; 4] = [0x017A_08ED, 0x0360_A691, 0x0360_A991, 0x046C_F034];
 /// `bool SeatWeaponAllowlist(CPed* ped, CVehicle* veh, u32 animSet, u32 layoutId)` (`0x14385A970`).
 /// Called by `DriveBy_HasSeatClips` (`0x141466FB6`) and `0x1436C9DDD`.
 const SEAT_ALLOWLIST_RVA: u32 = 0x0385_A970;
@@ -204,8 +211,12 @@ static ORIGINAL_CAN_USE_WEAPON: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CAN_START_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_MOVE_BUILDER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
+static PLAYER_VEH: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
+/// Direct `sub_1451E0E80` call sites (`0x1446CF034`, `0x14360A691/991`, `0x1417A08ED`) that
+/// borrowed a verified `DriveBySeatEntry*` for the player's bike/vehicle.
+static TABLE_DRIVEBY_BORROWED: AtomicU32 = AtomicU32::new(0);
 /// Lookups answered with the pistol's set (for the log).
 static BORROWED: AtomicU32 = AtomicU32::new(0);
 /// `DriveBy_HasSeatClips` calls overridden to `1` on seats/bikes that rejected even the pistol set.
@@ -544,6 +555,34 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: all 4 call sites verified to be `E8 rel32` targeting `0x1451E0E80` with
+    // `(rcx = layoutTable, rdx = CVehicle*) -> DriveBySeatEntry*`.
+    let table_calls = [
+        hooks::CallSite {
+            call_rva: TABLE_DRIVEBY_CALL_SITES[0],
+            original_rva: TABLE_DRIVEBY_RVA,
+            replacement: table_driveby_hook as *const c_void,
+        },
+        hooks::CallSite {
+            call_rva: TABLE_DRIVEBY_CALL_SITES[1],
+            original_rva: TABLE_DRIVEBY_RVA,
+            replacement: table_driveby_hook as *const c_void,
+        },
+        hooks::CallSite {
+            call_rva: TABLE_DRIVEBY_CALL_SITES[2],
+            original_rva: TABLE_DRIVEBY_RVA,
+            replacement: table_driveby_hook as *const c_void,
+        },
+        hooks::CallSite {
+            call_rva: TABLE_DRIVEBY_CALL_SITES[3],
+            original_rva: TABLE_DRIVEBY_RVA,
+            replacement: table_driveby_hook as *const c_void,
+        },
+    ];
+    let table_ok = unsafe {
+        hooks::redirect_with_tail_jumps(hooks::game_base(), hooks::game_size(), &table_calls, &[])
+    }
+    .is_ok();
     LAYOUT_MGR_OK.store(
         bytes_match(LAYOUT_LOOKUP_RVA, &LAYOUT_LOOKUP_SIG),
         Ordering::Release,
@@ -554,10 +593,10 @@ pub fn install() -> &'static str {
         driveby_ok,
         allowlist_ok,
         usable_gun_ok,
-        query_ok && can_use_ok && can_start_ok && move_ok,
+        query_ok && can_use_ok && can_start_ok && move_ok && table_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 9-hook native drive-by anim pipeline)"
+            "installed (full 10-hook native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -574,6 +613,16 @@ pub fn install() -> &'static str {
 pub fn set_player(ped: usize, enabled: bool) {
     PLAYER.store(ped, Ordering::Release);
     ENABLED.store(enabled, Ordering::Release);
+}
+
+/// The player's current vehicle pointer (`0` when on foot). Used by `table_driveby_hook` for an
+/// O(1) zero-syscall check on direct `sub_1451E0E80` clipset-streamer calls.
+pub fn set_player_vehicle(veh: usize) {
+    PLAYER_VEH.store(veh, Ordering::Release);
+}
+
+pub fn table_driveby_borrowed() -> u32 {
+    TABLE_DRIVEBY_BORROWED.load(Ordering::Relaxed)
 }
 
 pub fn borrowed() -> u32 {
@@ -966,21 +1015,53 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
 
     let (in_veh, seat_layout_hash) = ped_vehicle_layout(ped);
     if in_veh {
-        // Prefer an entry already live-verified for THIS exact `(seat_layout_hash, layout_hash)`;
-        // only fall back to the global car cache if the per-session scan has already run so a bike
-        // doesn't prematurely receive a car entry before `seat_clips_hook` finds a bike entry.
         let by_layout = layout_cache_get(seat_layout_hash, layout_hash);
+        let session = SESSION_DRIVEBY_ENTRY.load(Ordering::Acquire);
         let cached = if by_layout != 0 {
             by_layout
-        } else if SESSION_SCAN_DONE.load(Ordering::Acquire) {
-            ensure_cached_driveby_entry()
+        } else if session != 0 {
+            session
         } else {
-            0
+            ensure_cached_driveby_entry()
         };
         if should_borrow_driveby_entry(enabled, true, layout_hash, true, cached, force, false) {
             DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
             return cached;
         }
+    }
+    real
+}
+
+/// Redirected handler for the 4 direct `call 0x1451E0E80` sites (`0x1417A08ED`, `0x14360A691`,
+/// `0x14360A991`, `0x1446CF034`) that stream/load the drive-by MoVE clipset and check seat
+/// drive-by capability without going through `GetSeatDriveByEntry` (`0x1451E0D00`).
+extern "C" fn table_driveby_hook(layout_table: usize, veh: usize) -> usize {
+    // SAFETY: `TABLE_DRIVEBY_RVA` (`0x1451E0E80`) is unmodified; only its 4 direct call sites
+    // are redirected, so calling `game_addr(TABLE_DRIVEBY_RVA)` invokes the stock function.
+    let original: extern "C" fn(usize, usize) -> usize =
+        unsafe { core::mem::transmute(game_addr(TABLE_DRIVEBY_RVA)) };
+    let real = original(layout_table, veh);
+
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    let pveh = PLAYER_VEH.load(Ordering::Relaxed);
+    if !enabled || veh == 0 || veh != pveh {
+        return real;
+    }
+
+    let force = BORROW_DRIVEBY_INFO.load(Ordering::Acquire);
+    if !force && is_entry_valid_driver_info_fast(real) {
+        return real;
+    }
+
+    let session = SESSION_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    let cached = if session != 0 {
+        session
+    } else {
+        ensure_cached_driveby_entry()
+    };
+    if cached != 0 {
+        TABLE_DRIVEBY_BORROWED.fetch_add(1, Ordering::Relaxed);
+        return cached;
     }
     real
 }

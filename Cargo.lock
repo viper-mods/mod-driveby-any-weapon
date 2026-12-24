@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "viper-driveby-any-weapon"
-version = "0.3.3-beta.3"
+version = "0.3.3-beta.4"
 dependencies = [
  "viper",
  "viper-rt",
