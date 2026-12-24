@@ -231,10 +231,13 @@ struct State {
     fire_latched: bool,
     fire_last_down_ms: u64,
     fire_hold_start_ms: u64,
+    last_pad_poll_ms: u64,
     last_fallback_shot_ms: u64,
     fallback_shot_seq: u32,
     logged_fallback_shot: bool,
     shoot_natives: ShootNatives,
+    /// O(1) cache for the currently held weapon's `(weapon, is_firearm, catalog_idx)`.
+    cached_weapon_info: Option<(Weapon, bool, Option<usize>)>,
     /// Borrowed-animation count already logged.
     logged_borrowed: u32,
     /// Seat-clip override count already logged (e.g. motorcycles/bikes).
@@ -273,10 +276,12 @@ impl State {
             fire_latched: false,
             fire_last_down_ms: 0,
             fire_hold_start_ms: 0,
+            last_pad_poll_ms: 0,
             last_fallback_shot_ms: 0,
             fallback_shot_seq: 0,
             logged_fallback_shot: false,
             shoot_natives: ShootNatives::new(),
+            cached_weapon_info: None,
             logged_borrowed: 0,
             logged_seat_overrides: 0,
             logged_driveby_borrowed: 0,
@@ -521,24 +526,69 @@ impl State {
                     || controls::pressed(g, CTRL_VEH_PASSENGER_AIM)))
     }
 
-    /// Whether the drive-by fire trigger (never RT/R2 gas pedal) is currently pressed.
-    fn fire_button_down(g: &Game<'_>, driver: bool, now: u64) -> bool {
-        let lmb = win32::focused_window().is_some() && win32::async_key_down(VK_LBUTTON);
-        let pad = viper::pad::read_game_pad(now);
-        let attack = controls::pressed(g, CTRL_VEH_ATTACK)
-            || controls::pressed(g, CTRL_VEH_GUN_TRIGGER)
-            || pad.is_button_down(viper::PadButton::Rb)
-            || (!driver && controls::pressed(g, CTRL_VEH_PASSENGER_ATTACK));
-        attack || lmb
+    /// Cached O(1) firearm + catalog-index lookup for the weapon currently in the player's hand.
+    fn cached_weapon_meta(&mut self, g: &Game<'_>, me: &Ped<'_>, w: Weapon) -> (bool, Option<usize>) {
+        if let Some((cw, is_fa, idx)) = self.cached_weapon_info {
+            if cw == w {
+                return (is_fa, idx);
+            }
+        }
+        self.ensure_catalog(g);
+        let idx = self.catalog.iter().position(|m| m.weapon == w);
+        let thrown = idx
+            .and_then(|i| self.catalog.get(i))
+            .is_some_and(|m| m.group == "Thrown");
+        let is_fa = !thrown && me.ammo_type(w).ok().flatten().is_some();
+        self.cached_weapon_info = Some((w, is_fa, idx));
+        (is_fa, idx)
     }
 
-    fn is_fire_held(&mut self, g: &Game<'_>, driver: bool, now: u64) -> bool {
+    /// Whether the drive-by fire trigger (never RT/R2 gas pedal) is currently pressed.
+    fn fire_button_down(
+        &mut self,
+        g: &Game<'_>,
+        driver: bool,
+        now: u64,
+        seat_override_active: bool,
+    ) -> bool {
+        let attack = controls::pressed(g, CTRL_VEH_ATTACK)
+            || controls::pressed(g, CTRL_VEH_GUN_TRIGGER)
+            || (!driver && controls::pressed(g, CTRL_VEH_PASSENGER_ATTACK));
+        if attack {
+            return true;
+        }
+        if win32::focused_window().is_some() && win32::async_key_down(VK_LBUTTON) {
+            return true;
+        }
+        // Avoid polling XInput (`XInputGetState` x4) 100x/sec when driving normally in a car;
+        // poll at full rate only on seats with an active override or while a trigger pull is latched,
+        // and at a light 20Hz cadence otherwise.
+        if seat_override_active
+            || self.fire_latched
+            || now.saturating_sub(self.last_pad_poll_ms) >= 50
+        {
+            self.last_pad_poll_ms = now;
+            let pad = viper::pad::read_game_pad(now);
+            if pad.is_button_down(viper::PadButton::Rb) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_fire_held(
+        &mut self,
+        g: &Game<'_>,
+        driver: bool,
+        now: u64,
+        seat_override_active: bool,
+    ) -> bool {
         if self.menu_open {
             self.fire_latched = false;
             self.fire_hold_start_ms = 0;
             return false;
         }
-        let down = Self::fire_button_down(g, driver, now);
+        let down = self.fire_button_down(g, driver, now, seat_override_active);
         if down {
             self.fire_last_down_ms = now;
         }
@@ -602,7 +652,8 @@ impl State {
             return;
         };
         let held = me.weapon_in_hand().ok().flatten().filter(|&w| Self::is_real_weapon(w));
-        let held_is_firearm = held.map(|w| self.is_firearm(g, &me, w));
+        let held_meta = held.map(|w| self.cached_weapon_meta(g, &me, w));
+        let held_is_firearm = held_meta.map(|(is_fa, _)| is_fa);
         // Only remember firearms so non-firearms (flashlight, binoculars, bat, grenade) never
         // overwrite the player's drive-by gun.
         if let (Some(w), Some(true)) = (held, held_is_firearm) {
@@ -712,18 +763,17 @@ impl State {
         // Seamless fallback firing for motorcycles/bikes and any seat whose clip table has no
         // drive-by clips (where `DriveBy_HasSeatClips` had to be overridden so the gun stays in
         // hand, yet `Ped_HasUsableDriveByGun` / `TaskAimGunVehicleDriveBy` still cannot fire).
-        if let (Some(w), Some(true)) = (held, held_is_firearm) {
-            let fire_held = self.is_fire_held(g, driver, now);
+        if let (Some(w), Some((true, catalog_idx))) = (held, held_meta) {
             let seat_override_active =
                 hook::is_seat_override_active(hook::last_seat_override_ms(), self.entered_veh_ms);
+            let fire_held = self.is_fire_held(g, driver, now, seat_override_active);
             let hold_elapsed = if self.fire_hold_start_ms != 0 {
                 now.saturating_sub(self.fire_hold_start_ms)
             } else {
                 0
             };
-            self.ensure_catalog(g);
-            let group = self
-                .find_model(w)
+            let group = catalog_idx
+                .and_then(|i| self.catalog.get(i))
                 .map(Self::group_of)
                 .unwrap_or("Other");
             let cooldown = fallback_cooldown_ms(group);
@@ -1725,5 +1775,12 @@ mod tests {
         assert!(!hook::should_borrow_driveby_entry(
             true, true, std_hash, false, cached, true, false
         ));
+
+        // Canonical user-mode pointer filter (used on the zero-syscall hot path).
+        assert!(!hook::is_canonical_user_ptr(0));
+        assert!(!hook::is_canonical_user_ptr(0x1000));
+        assert!(!hook::is_canonical_user_ptr(0x1_0001));
+        assert!(!hook::is_canonical_user_ptr(0xFFFF_8000_0000_0000));
+        assert!(hook::is_canonical_user_ptr(0x0000_7FF6_1234_5678));
     }
 }

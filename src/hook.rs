@@ -136,11 +136,15 @@ static CACHED_DRIVEBY_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static CACHED_VERIFIED: AtomicBool = AtomicBool::new(false);
 /// Whether `LAYOUT_LOOKUP_RVA` (`0x1451E0DB0`) matched so `CVehicleMetadataMgr` scanning is safe.
 static LAYOUT_MGR_OK: AtomicBool = AtomicBool::new(false);
-/// Whether we already ran the one-shot `CVehicleMetadataMgr` scan for a verified entry.
+/// Whether we already ran the one-shot `CVehicleMetadataMgr` bootstrap scan in `ensure_cached_driveby_entry`.
+static BOOTSTRAP_SCAN_DONE: AtomicBool = AtomicBool::new(false);
+/// Whether we already ran the one-shot `CVehicleMetadataMgr` verified scan in `seat_clips_hook`.
 static METADATA_SCAN_DONE: AtomicBool = AtomicBool::new(false);
 /// Set for the current bike/vehicle session when its own seat entry failed `DriveBy_HasSeatClips`,
 /// instructing `seat_driveby_hook` to lend `CACHED_DRIVEBY_ENTRY` for real drive-by animations.
 static BORROW_DRIVEBY_INFO: AtomicBool = AtomicBool::new(false);
+/// Whether `seat_clips_hook` already tried a one-shot forced-borrow retry for the current vehicle.
+static BORROW_RETRY_TRIED: AtomicBool = AtomicBool::new(false);
 /// Number of times a bike/seat borrowed `CACHED_DRIVEBY_ENTRY` for native drive-by animations.
 static DRIVEBY_INFO_BORROWED: AtomicU32 = AtomicU32::new(0);
 /// Threads inside our own seat-clip check (its inner lookup must see the weapon's real key).
@@ -341,6 +345,7 @@ pub fn last_seat_override_ms() -> u64 {
 pub fn reset_seat_override() {
     LAST_SEAT_OVERRIDE_MS.store(0, Ordering::Release);
     BORROW_DRIVEBY_INFO.store(false, Ordering::Release);
+    BORROW_RETRY_TRIED.store(false, Ordering::Release);
 }
 
 /// Pure check: whether `seat_clips_hook` had to override `DriveBy_HasSeatClips` during the current
@@ -407,7 +412,38 @@ extern "C" fn lookup_hook(out: *mut u32, ped: usize, info: usize, extra: usize) 
     original(out, ped, info, extra)
 }
 
-fn is_entry_valid_driver_info(entry: usize) -> bool {
+/// Fast, zero-syscall canonical user-mode pointer check (aligned, above 64 KB null-guard page).
+#[inline]
+pub(crate) const fn is_canonical_user_ptr(addr: usize) -> bool {
+    addr >= 0x1_0000 && addr < 0x0000_8000_0000_0000 && (addr & 0x7) == 0
+}
+
+/// Zero-syscall validation for a `DriveBySeatEntry*` just returned by RAGE9's own
+/// `GetSeatDriveByEntry` (`0x1451E0D00`). RAGE9's own `GetSeatDriveByInfo` (`0x1451E0CE0`)
+/// dereferences `*(entry + 0x10)` directly with only a null check, so calling `VirtualQueryEx`
+/// (`sys::query`) on this hot path is both unnecessary and catastrophically slow under kernel
+/// VAD lock contention.
+#[inline]
+fn is_entry_valid_driver_info_fast(entry: usize) -> bool {
+    if !is_canonical_user_ptr(entry) {
+        return false;
+    }
+    // SAFETY: `entry` was just returned by RAGE9's own `GetSeatDriveByEntry` from static
+    // `vehiclelayouts.meta` memory.
+    let info = unsafe { rd::<usize>(entry + ENTRY_INFO_OFFSET) };
+    if !is_canonical_user_ptr(info) {
+        return false;
+    }
+    // SAFETY: `info` is RAGE9's own `CVehicleDriveByInfo*` inside static `vehiclelayouts.meta`.
+    let layout_id = unsafe { rd::<u32>(info + DRIVEBY_INFO_LAYOUT_ID_OFFSET) };
+    let clip_set_hash = unsafe { rd::<u32>(info + DRIVEBY_INFO_CLIPSET_OFFSET) };
+    let flags_u32 = unsafe { rd::<u32>(info + DRIVEBY_INFO_FLAGS_U32_OFFSET) };
+    is_valid_driver_driveby_info(info, flags_u32, layout_id, clip_set_hash)
+}
+
+/// Checked validation using `VirtualQueryEx`, used ONLY during the one-shot cold-start
+/// `CVehicleMetadataMgr` scan (`scan_metadata_driveby_entries`).
+fn is_entry_valid_driver_info_checked(entry: usize) -> bool {
     if !readable_range(entry, ENTRY_INFO_OFFSET + 8) {
         return false;
     }
@@ -465,7 +501,7 @@ fn scan_metadata_driveby_entries<F: FnMut(usize) -> bool>(mut visitor: F) -> boo
         }
         // `0x1451E0F6F`: default `DriveBySeatEntry*` at `table + 0x28`.
         let default_entry = unsafe { rd::<usize>(table + 0x28) };
-        if is_entry_valid_driver_info(default_entry) {
+        if is_entry_valid_driver_info_checked(default_entry) {
             visited += 1;
             if visitor(default_entry) {
                 return true;
@@ -480,7 +516,7 @@ fn scan_metadata_driveby_entries<F: FnMut(usize) -> bool>(mut visitor: F) -> boo
         if pair_count > 0 && readable_range(pairs, pair_count * 16) {
             for j in 0..pair_count {
                 let entry = unsafe { rd::<usize>(pairs + j * 16 + 8) };
-                if entry != default_entry && is_entry_valid_driver_info(entry) {
+                if entry != default_entry && is_entry_valid_driver_info_checked(entry) {
                     visited += 1;
                     if visitor(entry) {
                         return true;
@@ -495,8 +531,8 @@ fn scan_metadata_driveby_entries<F: FnMut(usize) -> bool>(mut visitor: F) -> boo
     false
 }
 
-/// Returns a cached `DriveBySeatEntry*`, bootstrapping from `CANDIDATE_DRIVEBY_ENTRY` or
-/// `CVehicleMetadataMgr` on cold start if needed.
+/// Returns a cached `DriveBySeatEntry*`, bootstrapping from `CANDIDATE_DRIVEBY_ENTRY` or a
+/// one-shot `CVehicleMetadataMgr` scan on cold start if needed. Always O(1) after the first call.
 fn ensure_cached_driveby_entry() -> usize {
     let cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
     if cached != 0 {
@@ -506,6 +542,9 @@ fn ensure_cached_driveby_entry() -> usize {
     if cand != 0 {
         let _ = CACHED_DRIVEBY_ENTRY.compare_exchange(0, cand, Ordering::AcqRel, Ordering::Relaxed);
         return CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    }
+    if BOOTSTRAP_SCAN_DONE.swap(true, Ordering::AcqRel) {
+        return 0;
     }
     let mut found = 0usize;
     scan_metadata_driveby_entries(|entry| {
@@ -522,38 +561,54 @@ fn ensure_cached_driveby_entry() -> usize {
 extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) -> usize {
     // SAFETY: ORIGINAL_SEAT_DRIVEBY is published before the entry is patched.
     let original: extern "C" fn(usize, u32, usize) -> usize =
-        unsafe { core::mem::transmute(ORIGINAL_SEAT_DRIVEBY.load(Ordering::Acquire)) };
+        unsafe { core::mem::transmute(ORIGINAL_SEAT_DRIVEBY.load(Ordering::Relaxed)) };
     let real = original(ped, layout_hash, seat_info);
-    let real_valid = is_entry_valid_driver_info(real);
 
-    // Record any driver-enabled standard-seat entry observed from any ped (including ambient NPCs).
-    if layout_hash == LAYOUT_HASH_STANDARD_SEAT
-        && real_valid
-        && !CACHED_VERIFIED.load(Ordering::Acquire)
-    {
-        CANDIDATE_DRIVEBY_ENTRY.store(real, Ordering::Release);
+    // O(1) fast exit for non-standard layout hashes (zero memory reads, zero syscalls).
+    if layout_hash != LAYOUT_HASH_STANDARD_SEAT {
+        return real;
     }
 
-    let enabled = ENABLED.load(Ordering::Acquire);
-    let ped_matches = ped != 0 && ped == PLAYER.load(Ordering::Acquire);
-    if enabled && ped_matches && layout_hash == LAYOUT_HASH_STANDARD_SEAT {
-        let force = BORROW_DRIVEBY_INFO.load(Ordering::Acquire);
-        if (force || !real_valid) && in_vehicle(ped) {
-            let cached = ensure_cached_driveby_entry();
-            if should_borrow_driveby_entry(
-                enabled,
-                ped_matches,
-                layout_hash,
-                true,
-                cached,
-                force,
-                real_valid,
-            ) {
-                if !real_valid {
-                    DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
-                }
-                return cached;
-            }
+    let is_player = ped != 0 && ped == PLAYER.load(Ordering::Relaxed);
+    if !is_player {
+        // Harvest a driver-enabled standard-seat entry from ambient NPCs until one is live-verified,
+        // using zero-syscall pointer checks. Once verified, non-player peds do 0 pointer reads.
+        if real != 0
+            && !CACHED_VERIFIED.load(Ordering::Relaxed)
+            && is_entry_valid_driver_info_fast(real)
+        {
+            CANDIDATE_DRIVEBY_ENTRY.store(real, Ordering::Release);
+        }
+        return real;
+    }
+
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    if !enabled {
+        return real;
+    }
+
+    // Fast path when forced borrowing is active for the player's current bike/seat.
+    let force = BORROW_DRIVEBY_INFO.load(Ordering::Acquire);
+    if force {
+        let cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+        if cached != 0 && in_vehicle(ped) {
+            return cached;
+        }
+    }
+
+    let real_valid = is_entry_valid_driver_info_fast(real);
+    if real_valid {
+        if !CACHED_VERIFIED.load(Ordering::Relaxed) {
+            CANDIDATE_DRIVEBY_ENTRY.store(real, Ordering::Release);
+        }
+        return real;
+    }
+
+    if in_vehicle(ped) {
+        let cached = ensure_cached_driveby_entry();
+        if should_borrow_driveby_entry(enabled, true, layout_hash, true, cached, force, false) {
+            DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
+            return cached;
         }
     }
     real
@@ -562,14 +617,14 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
 extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
     // SAFETY: ORIGINAL_SEAT_CLIPS is published before the entry is patched.
     let original: extern "C" fn(usize, usize) -> u8 =
-        unsafe { core::mem::transmute(ORIGINAL_SEAT_CLIPS.load(Ordering::Acquire)) };
+        unsafe { core::mem::transmute(ORIGINAL_SEAT_CLIPS.load(Ordering::Relaxed)) };
     let real = original(ped, info);
     if real != 0 {
         // A seat's `CVehicleDriveByInfo` just passed `DriveBy_HasSeatClips` natively: mark the
         // active or candidate entry as live-verified so bikes can reuse it immediately.
-        if !CACHED_VERIFIED.load(Ordering::Acquire) {
+        if !CACHED_VERIFIED.load(Ordering::Relaxed) {
             let active_cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
-            if active_cached != 0 && ped == PLAYER.load(Ordering::Acquire) {
+            if active_cached != 0 && ped == PLAYER.load(Ordering::Relaxed) {
                 CACHED_VERIFIED.store(true, Ordering::Release);
             } else {
                 let cand = CANDIDATE_DRIVEBY_ENTRY.load(Ordering::Acquire);
@@ -581,18 +636,21 @@ extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
         }
         return real;
     }
-    let enabled = ENABLED.load(Ordering::Acquire);
-    let ped_matches = ped != 0 && info != 0 && ped == PLAYER.load(Ordering::Acquire);
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    let ped_matches = ped != 0 && info != 0 && ped == PLAYER.load(Ordering::Relaxed);
     if enabled && ped_matches {
         let tid = sys::thread_id();
         // SAFETY: `info` is the game's weapon anim info for this call.
         let key = unsafe { rd::<u32>(info + ANIM_KEY) };
         let in_chk = thread_in_check(tid);
         if !in_chk && key != 0 && in_vehicle(ped) {
-            // 1. If we already have a cached entry and haven't turned on forced borrowing for this
-            //    bike/seat yet, enable it and retry `DriveBy_HasSeatClips` natively once.
+            // 1. If we already have a cached entry and haven't tried forced borrowing for this
+            //    bike/seat yet, enable it and retry `DriveBy_HasSeatClips` natively ONCE.
             let cached = ensure_cached_driveby_entry();
-            if cached != 0 && !BORROW_DRIVEBY_INFO.load(Ordering::Acquire) {
+            if cached != 0
+                && !BORROW_DRIVEBY_INFO.load(Ordering::Acquire)
+                && !BORROW_RETRY_TRIED.swap(true, Ordering::AcqRel)
+            {
                 BORROW_DRIVEBY_INFO.store(true, Ordering::Release);
                 let retry = original(ped, info);
                 if retry != 0 {

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.2-beta.5
+
+- **Fixed: massive FPS drop introduced in `v0.3.2-beta.3`/`beta.4`.**
+  - Eliminated per-call `VirtualQueryEx` (`sys::query`) kernel syscalls from the hot
+    `GetSeatDriveByEntry` (`0x1451E0D00`) detour (`seat_driveby_hook`), which previously ran
+    two `VirtualQueryEx` calls on every single ped/vehicle query across all world peds and worker
+    threads (causing severe Windows VAD lock contention even on foot or in normal cars).
+  - Made `seat_driveby_hook` an O(1) zero-syscall fast path: non-standard layout hashes and
+    non-player peds exit immediately, and `real` entries returned by RAGE9 are validated via
+    zero-syscall canonical pointer checks.
+  - Guarded cold-start `CVehicleMetadataMgr` bootstrapping (`BOOTSTRAP_SCAN_DONE`) and
+    per-vehicle `DriveBy_HasSeatClips` forced-borrow retries (`BORROW_RETRY_TRIED`) so neither
+    can ever repeat on hot paths.
+  - Cached the held weapon's firearm/group lookup in `State` (O(1) per tick) and reduced idle
+    `XInputGetState` polling from 100Hz to 20Hz while driving normally.
+
 ## v0.3.2-beta.4
 
 - **Fixed: missing aiming & shooting animations on bikes/motorcycles.**
