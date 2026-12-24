@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.2
+
+- **Promoted `v0.3.2-beta.1` through `v0.3.2-beta.5` to Stable:**
+  - Full drive-by support on motorcycles/bikes with any firearm (pistols, SMGs, shotguns, rifles,
+    snipers, machine guns), including paired `DriveBy_HasSeatClips` and `GetSeatDriveByEntry`
+    detours, cold-start `CVehicleMetadataMgr` bootstrapping, and seamless full-auto/buckshot
+    fallback firing on bike seats without native drive-by clipsets.
+  - Eliminated per-call `VirtualQueryEx` syscalls from `seat_driveby_hook` for an O(1) zero-syscall
+    hot path with no FPS impact, cached held-weapon firearm/group checks, and reduced idle XInput
+    polling while driving normally.
+
 ## v0.3.2-beta.5
 
 - **Fixed: massive FPS drop introduced in `v0.3.2-beta.3`/`beta.4`.**
