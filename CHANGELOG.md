@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.3-beta.10
+
+- **Fixed: Hooked the actual vehicle `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`) & `CanDoDriveBy` (`0x144AC8A50`) instead of the mount-only (`+0x8E8`) task:**
+  - `v0.3.3-beta.9` telemetry (`cds=0/0, cuc=0/0, oh=0/45 why=0x1`) immediately revealed that
+    `0x1447008C0` / `0x144706CB0` is the **mount (`+0x8E8`)** drive-by task, NOT the vehicle
+    (`+0x898`) drive-by task.
+  - Traced the vehicle `+0x898` `CTaskVehicleGun` creator (`0x144ACB540`) -> `CTaskPlayerDriveBy::UpdateFSM`
+    (`0x145F34810`) -> `State_1_Idle_OnUpdate` (`0x144ACAD60`) -> **`ChooseDriveByState` (`0x144AC7B60`)**
+    -> **`CanDoDriveBy` (`0x144AC8A50`)** (which returns `1` -> State `2` `CTaskVehicleGun`, taking
+    the right hand off the motorcycle handlebars to aim/fire).
+  - Replaced the mount hook with player-only, in-vehicle-only detours on:
+    1. `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`, 16-byte verified prologue): forces
+       `1 -> 2` (`State_DriveBy` -> `CTaskVehicleGun`) when aiming/firing a firearm in a vehicle.
+    2. `CTaskPlayerDriveBy::CanDoDriveBy` (`0x144AC8A50`, 15-byte verified prologue): unblocks
+       `0 -> 1` for player firearms in vehicles (bypassing `[wmgr+0x88] != [wmgr+0x90]` / driver gates).
+
 ## v0.3.3-beta.9
 
 - **Fixed: `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144706CB0`) & `DriveBy_CanUseClipSet` (`0x141466E70`) keeping motorcycle riders stuck in State 1 (both hands on handlebars):**

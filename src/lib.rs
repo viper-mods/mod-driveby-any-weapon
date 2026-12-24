@@ -266,8 +266,10 @@ struct State {
     logged_two_handed_overridden: u32,
     /// `DriveBy_CanUseClipSet` (`0x141466E70`) unblocks logged.
     logged_can_use_clipset_unblocked: u32,
-    /// `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144706CB0`) `-1 -> 2` transitions logged.
+    /// `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`) `1 -> 2` transitions logged.
     logged_choose_state_forced: u32,
+    /// `CTaskPlayerDriveBy::CanDoDriveBy` (`0x144AC8A50`) `0 -> 1` unblocks logged.
+    logged_can_do_driveby_unblocked: u32,
     /// Direct `sub_1451E0E80` clipset-streamer borrows already logged.
     logged_table_driveby_borrowed: u32,
     menu_open: bool,
@@ -323,6 +325,7 @@ impl State {
             logged_two_handed_overridden: 0,
             logged_can_use_clipset_unblocked: 0,
             logged_choose_state_forced: 0,
+            logged_can_do_driveby_unblocked: 0,
             logged_table_driveby_borrowed: 0,
             menu_open: false,
             catalog: Vec::new(),
@@ -896,7 +899,16 @@ impl State {
             self.logged_choose_state_forced = cds_forced;
             self.ensure_catalog(g);
             viper::log!(
-                "driveby-any-weapon v{MOD_VERSION}: ChooseDriveByState (0x144706CB0) started CTaskVehicleGun (state 2) for {}",
+                "driveby-any-weapon v{MOD_VERSION}: ChooseDriveByState (0x144AC7B60) started CTaskVehicleGun (state 2) for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let cdd_unblocked = hook::can_do_driveby_unblocked();
+        if cdd_unblocked > 0 && self.logged_can_do_driveby_unblocked == 0 {
+            self.logged_can_do_driveby_unblocked = cdd_unblocked;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: CanDoDriveBy (0x144AC8A50) unblocked for {}",
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
@@ -994,9 +1006,9 @@ impl State {
                                         .unwrap_or("Other");
                                     let (veh_type, c71_flags, mode_544, seat_724, db_e4, p54f) =
                                         hook::diag_snapshot(me.entity().address(), veh_addr);
-                                    let (us_c, oh_c, af_r, cuc_z, cds_c, oh_why) = hook::raw_diag_counts();
+                                    let (us_c, oh_c, af_r, cuc_z, cds_c, oh_why, cdd_c) = hook::raw_diag_counts();
                                     viper::log!(
-                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, vtype={}, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, p54f={:#x}, brw={}, tbl_b={}, db_b={}, us={}/{}, cs={}, cu={}, m1={}, m2={}, oh={}/{} why={:#x}, af={}/{}, th={}, cuc={}/{}, cds={}/{})",
+                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, vtype={}, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, p54f={:#x}, brw={}, tbl_b={}, db_b={}, us={}/{}, cs={}, cu={}, m1={}, m2={}, oh={}/{} why={:#x}, af={}/{}, th={}, cuc={}/{}, cds={}/{}, cdd={}/{})",
                                         self.label_for(w),
                                         grp,
                                         pellets,
@@ -1026,7 +1038,9 @@ impl State {
                                         hook::can_use_clipset_unblocked(),
                                         cuc_z,
                                         hook::choose_state_forced(),
-                                        cds_c
+                                        cds_c,
+                                        hook::can_do_driveby_unblocked(),
+                                        cdd_c
                                     );
                                 }
                             }

@@ -206,14 +206,23 @@ const CAN_USE_CLIPSET_PROLOGUE: [u8; 17] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x01,
     0x00, 0x00,
 ];
-/// `CTaskPlayerDriveBy::ChooseDriveByState(CTask*, CPed*) -> i32` (`0x144706CB0`, game 1.0.2.1):
-/// decides whether `CTaskPlayerDriveBy` State 1 (idle / hands on handlebars) transitions into
-/// State 2 (`CTaskVehicleGun` aim/shoot) or stays idle (`-1`).
-/// Clean 16-byte prologue with zero RIP-relative bytes (`0x144706CB0..0x144706CC0`).
-const CHOOSE_DRIVEBY_STATE_RVA: u32 = 0x0470_6CB0;
+/// `CTaskPlayerDriveBy::ChooseDriveByState(CTask*, CPed*) -> i32` (`0x144AC7B60`, game 1.0.2.1):
+/// called every frame by `CTaskPlayerDriveBy::State_1_Idle_OnUpdate` (`0x144ACAD60` -> `0x144ACAFA0`,
+/// vehicle `+0x898`). Returns `1` (stay idle / hands on handlebars) or `2` (`State_DriveBy` ->
+/// `0x144ACB540` spawns `CTaskVehicleGun`).
+/// Clean 16-byte prologue with zero RIP-relative bytes (`0x144AC7B60..0x144AC7B70`).
+const CHOOSE_DRIVEBY_STATE_RVA: u32 = 0x04AC_7B60;
 const CHOOSE_DRIVEBY_STATE_PROLOGUE: [u8; 16] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
-    0x38,
+    0x68,
+];
+/// `CTaskPlayerDriveBy::CanDoDriveBy(CTask*, CPed*, CVehicle*) -> u8` (`0x144AC8A50`, game 1.0.2.1):
+/// called at `0x144AC815D` inside `ChooseDriveByState`; returning `1` transitions immediately to
+/// State `2` (`CTaskVehicleGun` aim/shoot).
+/// Clean 15-byte prologue with zero RIP-relative bytes (`0x144AC8A50..0x144AC8A5F`).
+const CAN_DO_DRIVEBY_RVA: u32 = 0x04AC_8A50;
+const CAN_DO_DRIVEBY_PROLOGUE: [u8; 15] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00,
 ];
 /// Vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`),
 /// `GetSeatDriveByEntry` (`0x1451E0D00`), and `GetSeatDriveByLayoutHash` (`0x1450E18B0`):
@@ -292,6 +301,7 @@ static ORIGINAL_AIM_FIRE_BLOCK: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_IS_TWO_HANDED: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CAN_USE_CLIPSET: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CHOOSE_DRIVEBY_STATE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_CAN_DO_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_VEH: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -326,9 +336,12 @@ static TWO_HANDED_OVERRIDDEN: AtomicU32 = AtomicU32::new(0);
 /// `DriveBy_CanUseClipSet` (`0x141466E70`) calls unblocked (`0 -> 1`) for player firearms in vehicles.
 static CAN_USE_CLIPSET_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
 static CAN_USE_CLIPSET_ZEROS: AtomicU32 = AtomicU32::new(0);
-/// `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144706CB0`) calls forced (`-1 -> 2`) when aiming/firing.
+/// `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`) calls forced (`1 -> 2`) when aiming/firing.
 static CHOOSE_STATE_FORCED: AtomicU32 = AtomicU32::new(0);
 static CHOOSE_STATE_CALLS: AtomicU32 = AtomicU32::new(0);
+/// `CTaskPlayerDriveBy::CanDoDriveBy` (`0x144AC8A50`) calls unblocked (`0 -> 1`) for player firearms.
+static CAN_DO_DRIVEBY_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
+static CAN_DO_DRIVEBY_CALLS: AtomicU32 = AtomicU32::new(0);
 /// Raw call counters for player-in-vehicle diagnostics (`Ped_HasUsableDriveByGun`, `UpdatePedVehWeaponFlag`, `RequiresAimBeforeFire==1`).
 static USABLE_GUN_CALLS: AtomicU32 = AtomicU32::new(0);
 static VEH_WFLAG_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -793,6 +806,21 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: CAN_DO_DRIVEBY_PROLOGUE is 15 bytes with no RIP-relative instructions; same ABI.
+    let can_do_driveby_ok = bytes_match(CAN_DO_DRIVEBY_RVA, &CAN_DO_DRIVEBY_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    CAN_DO_DRIVEBY_RVA,
+                    &CAN_DO_DRIVEBY_PROLOGUE,
+                    can_do_driveby_hook as *const c_void,
+                    Some(&ORIGINAL_CAN_DO_DRIVEBY),
+                )
+            },
+            Ok(Some(_))
+        );
     // SAFETY: all 4 call sites verified to be `E8 rel32` targeting `0x1451E0E80` with
     // `(rcx = layoutTable, rdx = CVehicle*) -> DriveBySeatEntry*`.
     let table_calls = [
@@ -848,10 +876,11 @@ pub fn install() -> &'static str {
             && two_handed_ok
             && can_use_clipset_ok
             && choose_state_ok
+            && can_do_driveby_ok
             && guards_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 16-hook + 4-guard native car+bike drive-by anim pipeline)"
+            "installed (full 17-hook + 4-guard native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -984,7 +1013,11 @@ pub fn choose_state_forced() -> u32 {
     CHOOSE_STATE_FORCED.load(Ordering::Relaxed)
 }
 
-pub fn raw_diag_counts() -> (u32, u32, u32, u32, u32, u32) {
+pub fn can_do_driveby_unblocked() -> u32 {
+    CAN_DO_DRIVEBY_UNBLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn raw_diag_counts() -> (u32, u32, u32, u32, u32, u32, u32) {
     (
         USABLE_GUN_CALLS.load(Ordering::Relaxed),
         VEH_WFLAG_CALLS.load(Ordering::Relaxed),
@@ -992,6 +1025,7 @@ pub fn raw_diag_counts() -> (u32, u32, u32, u32, u32, u32) {
         CAN_USE_CLIPSET_ZEROS.load(Ordering::Relaxed),
         CHOOSE_STATE_CALLS.load(Ordering::Relaxed),
         VEH_WFLAG_WHY.load(Ordering::Relaxed),
+        CAN_DO_DRIVEBY_CALLS.load(Ordering::Relaxed),
     )
 }
 
@@ -1856,11 +1890,12 @@ extern "C" fn driveby_can_use_clipset_hook(ped: usize, anim_info: usize) -> u8 {
     0
 }
 
-/// Detour on `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144706CB0`): decides whether
-/// `CTaskPlayerDriveBy` State 1 (idle / both hands on handlebars) transitions to State 2
-/// (`CTaskVehicleGun` aim/shoot) or stays idle (`-1`). When the local player is in a vehicle
-/// holding a firearm and actively aiming/firing yet `ChooseDriveByState` returned `-1`, return `2`
-/// so `CTaskVehicleGun` starts natively (taking the right hand off the handlebars to aim/fire).
+/// Detour on `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`): called every frame by
+/// `CTaskPlayerDriveBy::State_1_Idle_OnUpdate` (`0x144ACAD60` -> `0x144ACAFA0`, vehicle `+0x898`).
+/// Returns `1` (stay idle / hands on handlebars) or `2` (`State_DriveBy` -> `0x144ACB540` spawns
+/// `CTaskVehicleGun`). When the local player is in a vehicle holding a firearm and actively
+/// aiming/firing yet `ChooseDriveByState` returned `1`, return `2` so `CTaskVehicleGun` starts
+/// natively (taking the right hand off the handlebars to aim/fire).
 extern "C" fn choose_driveby_state_hook(task: usize, ped: usize) -> i32 {
     // SAFETY: ORIGINAL_CHOOSE_DRIVEBY_STATE is published before the entry is patched.
     let original: extern "C" fn(usize, usize) -> i32 =
@@ -1871,10 +1906,10 @@ extern "C" fn choose_driveby_state_hook(task: usize, ped: usize) -> i32 {
         return real;
     }
     CHOOSE_STATE_CALLS.fetch_add(1, Ordering::Relaxed);
-    if real != -1 || !in_vehicle(ped) {
+    if real != 1 || !in_vehicle(ped) {
         return real;
     }
-    // SAFETY: `ped` is the live player ped; all helper RVAs & offsets verified in `0x141A6F630`/`0x144707180`.
+    // SAFETY: `ped` is the live player ped; all helper RVAs & offsets verified in `0x141A6F630`/`0x144AC8A50`.
     let should_start = unsafe {
         let entity_id = rd::<u32>(ped + ENTITY_ID);
         let get_wmgr: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(PED_WMGR_RVA));
@@ -1937,6 +1972,69 @@ extern "C" fn choose_driveby_state_hook(task: usize, ped: usize) -> i32 {
         return 2;
     }
     real
+}
+
+/// Detour on `CTaskPlayerDriveBy::CanDoDriveBy` (`0x144AC8A50`): called at `0x144AC815D` inside
+/// `ChooseDriveByState` (`0x144AC7B60`). When the local player is in a vehicle holding a firearm
+/// (`HasFlag(0x19) != 0`, not unarmed `+0x351 & 0x80`) yet `CanDoDriveBy` returns `0` (e.g. due
+/// to `[wmgr + 0x88] != [wmgr + 0x90]` or driver/bike gate), return `1` so `ChooseDriveByState`
+/// transitions to State `2` (`CTaskVehicleGun`).
+extern "C" fn can_do_driveby_hook(task: usize, ped: usize, veh: usize) -> u8 {
+    // SAFETY: ORIGINAL_CAN_DO_DRIVEBY is published before the entry is patched.
+    let original: extern "C" fn(usize, usize, usize) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_CAN_DO_DRIVEBY.load(Ordering::Relaxed)) };
+    let real = original(task, ped, veh);
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    if !enabled || ped == 0 || ped != PLAYER.load(Ordering::Relaxed) {
+        return real;
+    }
+    CAN_DO_DRIVEBY_CALLS.fetch_add(1, Ordering::Relaxed);
+    if real != 0 || veh == 0 || !in_vehicle(ped) {
+        return real;
+    }
+    // SAFETY: `ped` is the live player ped; helper RVAs & offsets verified in `0x144AC8A50`.
+    let has_firearm = unsafe {
+        let entity_id = rd::<u32>(ped + ENTITY_ID);
+        let get_wmgr: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(PED_WMGR_RVA));
+        let wmgr = get_wmgr(entity_id);
+        if !is_canonical_user_ptr(wmgr) {
+            false
+        } else {
+            let eq_hand = rd::<usize>(wmgr + 0x88);
+            let eq = if is_canonical_user_ptr(eq_hand) {
+                eq_hand
+            } else {
+                rd::<usize>(wmgr + 0x90)
+            };
+            let wobj = if is_canonical_user_ptr(eq) {
+                rd::<usize>(eq + 0x20)
+            } else {
+                0
+            };
+            let anim_info = if is_canonical_user_ptr(wobj) {
+                rd::<usize>(wobj + 0x28)
+            } else {
+                0
+            };
+            let winfo = if is_canonical_user_ptr(anim_info) {
+                rd::<usize>(anim_info + 0x10)
+            } else {
+                0
+            };
+            if !is_canonical_user_ptr(winfo) || (rd::<u8>(winfo + 0x351) & 0x80) != 0 {
+                false
+            } else {
+                let has_flag: extern "C" fn(usize, u32) -> u8 =
+                    core::mem::transmute(game_addr(WEAPON_HAS_FLAG_RVA));
+                has_flag(winfo, WEAPON_FLAG_FIREARM) != 0
+            }
+        }
+    };
+    if has_firearm {
+        CAN_DO_DRIVEBY_UNBLOCKED.fetch_add(1, Ordering::Relaxed);
+        return 1;
+    }
+    0
 }
 
 extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
