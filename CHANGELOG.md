@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.3.3-beta.1
+
+- **Native aiming, leaning, firing, recoil & muzzle-flash animations for all weapons in cars & bikes:**
+  - Added a detour on `Ped_HasUsableDriveByGun` (`0x14158F000`, verified 20-byte prologue) that
+    bypasses ONLY `CWeaponInfo::HasFlag(0xD7)` (`CanBeUsedInDriveby`, `0x14158F180`) for the local
+    player in a vehicle without mutating shared `CWeaponInfo` structs, while preserving every
+    subsequent `DriveBy_HasSeatClips` and ped-state check. This lets `TaskPlayerInVehicle`
+    (`0x141a700d8`) transition natively into State 9 (`TaskPlayerDriveBy` -> `TaskAimGunVehicleDriveBy`)
+    for rifles, shotguns, snipers, machine guns, and heavy weapons instead of falling through to
+    un-animated fallback bullets.
+  - Added a detour on `SeatWeaponAllowlist` (`sub_14385A970`, verified 19-byte prologue) for the
+    local player in a vehicle so each vehicle's own `CVehicleDriveByInfo` and MoVE clipset
+    (`veh@driveby@bike@...` on bikes, `veh@driveby@std@...` on cars) can pass straight through to
+    the clip database (`0xCDF20891`).
+  - Replaced the single global `CACHED_DRIVEBY_ENTRY` with a per-seat-layout-hash (`PedComponent71 + 0x724`)
+    verified cache so cars and bikes never poison each other's drive-by layout cache (fixing the bug
+    where entering a car first prevented bikes from finding a verified bike drive-by entry).
+  - All hot paths remain O(1) with zero `VirtualQueryEx` syscalls and zero FPS impact; NPCs and
+    on-foot animations remain completely untouched.
+
 ## v0.3.2
 
 - **Promoted `v0.3.2-beta.1` through `v0.3.2-beta.5` to Stable:**

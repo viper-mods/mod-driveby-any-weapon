@@ -244,6 +244,10 @@ struct State {
     logged_seat_overrides: u32,
     /// Borrowed seat drive-by info count already logged (enables native bike animations).
     logged_driveby_borrowed: u32,
+    /// Seat weapon-allowlist overrides already logged.
+    logged_allowlist_overrides: u32,
+    /// `Ped_HasUsableDriveByGun` unblocks (non-0xD7 firearms) already logged.
+    logged_usable_gun_unblocked: u32,
     menu_open: bool,
     catalog: Vec<WeaponModel>,
     open_groups: Vec<String>,
@@ -285,6 +289,8 @@ impl State {
             logged_borrowed: 0,
             logged_seat_overrides: 0,
             logged_driveby_borrowed: 0,
+            logged_allowlist_overrides: 0,
+            logged_usable_gun_unblocked: 0,
             menu_open: false,
             catalog: Vec::new(),
             open_groups: Vec::new(),
@@ -748,6 +754,24 @@ impl State {
             self.ensure_catalog(g);
             viper::log!(
                 "driveby-any-weapon v{MOD_VERSION}: borrowed verified drive-by seat layout for {} (enabling native bike aiming/shooting animations)",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let allow_ov = hook::allowlist_overrides();
+        if allow_ov > 0 && self.logged_allowlist_overrides == 0 {
+            self.logged_allowlist_overrides = allow_ov;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: seat weapon allowlist unblocked for {} (keeping vehicle's own MoVE drive-by clipset)",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let gun_unblocked = hook::usable_gun_unblocked();
+        if gun_unblocked > 0 && self.logged_usable_gun_unblocked == 0 {
+            self.logged_usable_gun_unblocked = gun_unblocked;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: Ped_HasUsableDriveByGun unblocked for {} (bypassed CWeaponInfo flag 0xD7 -> native TaskPlayerDriveBy)",
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
@@ -1782,5 +1806,19 @@ mod tests {
         assert!(!hook::is_canonical_user_ptr(0x1_0001));
         assert!(!hook::is_canonical_user_ptr(0xFFFF_8000_0000_0000));
         assert!(hook::is_canonical_user_ptr(0x0000_7FF6_1234_5678));
+
+        // Seat weapon allowlist & Ped_HasUsableDriveByGun unblock gates: player-only, in-vehicle-only.
+        assert!(hook::should_override_allowlist(true, true, 0xDF1F_5308, true, 0));
+        assert!(!hook::should_override_allowlist(true, true, 0xDF1F_5308, true, 1));
+        assert!(!hook::should_override_allowlist(true, false, 0xDF1F_5308, true, 0));
+        assert!(!hook::should_override_allowlist(true, true, 0, true, 0));
+        assert!(!hook::should_override_allowlist(true, true, 0xDF1F_5308, false, 0));
+        assert!(!hook::should_override_allowlist(false, true, 0xDF1F_5308, true, 0));
+
+        assert!(hook::should_unblock_usable_gun(true, true, true, 0));
+        assert!(!hook::should_unblock_usable_gun(true, true, true, 1));
+        assert!(!hook::should_unblock_usable_gun(true, false, true, 0));
+        assert!(!hook::should_unblock_usable_gun(true, true, false, 0));
+        assert!(!hook::should_unblock_usable_gun(false, true, true, 0));
     }
 }
