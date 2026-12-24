@@ -256,6 +256,10 @@ struct State {
     logged_can_start_unblocked: u32,
     /// `DriveByMoveBuilder` `*out_has_gun_anim = 1` overrides already logged.
     logged_move_gun_anim_forced: u32,
+    /// `DriveByMoveBuilder2` (`0x143606AC0`) `*out_has_gun_anim = 1` overrides already logged.
+    logged_move2_gun_anim_forced: u32,
+    /// `UpdatePedVehWeaponFlag` (`0x141A6F630`) `PedComponent71 + 0x54F |= 1` restorations logged.
+    logged_onehand_flag_forced: u32,
     /// Direct `sub_1451E0E80` clipset-streamer borrows already logged.
     logged_table_driveby_borrowed: u32,
     menu_open: bool,
@@ -305,6 +309,8 @@ impl State {
             logged_can_use_unblocked: 0,
             logged_can_start_unblocked: 0,
             logged_move_gun_anim_forced: 0,
+            logged_move2_gun_anim_forced: 0,
+            logged_onehand_flag_forced: 0,
             logged_table_driveby_borrowed: 0,
             menu_open: false,
             catalog: Vec::new(),
@@ -828,6 +834,24 @@ impl State {
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
+        let move2_forced = hook::move2_gun_anim_forced();
+        if move2_forced > 0 && self.logged_move2_gun_anim_forced == 0 {
+            self.logged_move2_gun_anim_forced = move2_forced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: DriveByMoveBuilder2 (0x143606AC0) forced 1H gun anim flag for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let oh_forced = hook::onehand_flag_forced();
+        if oh_forced > 0 && self.logged_onehand_flag_forced == 0 {
+            self.logged_onehand_flag_forced = oh_forced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: UpdatePedVehWeaponFlag (0x141A6F630) restored 1H vehicle weapon flag for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
         let tbl_borrowed = hook::table_driveby_borrowed();
         if tbl_borrowed > 0 && self.logged_table_driveby_borrowed == 0 {
             self.logged_table_driveby_borrowed = tbl_borrowed;
@@ -920,21 +944,30 @@ impl State {
                                         .find_model(w)
                                         .map(Self::group_of)
                                         .unwrap_or("Other");
-                                    let (c71_flags, mode_544, seat_724, db_e4) =
-                                        hook::diag_snapshot(me.entity().address());
+                                    let (veh_type, c71_flags, mode_544, seat_724, db_e4, p54f) =
+                                        hook::diag_snapshot(me.entity().address(), veh_addr);
                                     viper::log!(
-                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, tbl_b={}, db_b={})",
+                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, vtype={}, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, p54f={:#x}, brw={}, tbl_b={}, db_b={}, us={}, cs={}, cu={}, m1={}, m2={}, oh={})",
                                         self.label_for(w),
                                         grp,
                                         pellets,
                                         seat_override_active,
                                         cooldown,
+                                        veh_type,
                                         c71_flags,
                                         mode_544,
                                         seat_724,
                                         db_e4,
+                                        p54f,
+                                        hook::borrowed(),
                                         hook::table_driveby_borrowed(),
-                                        hook::driveby_info_borrowed()
+                                        hook::driveby_info_borrowed(),
+                                        hook::usable_gun_unblocked(),
+                                        hook::can_start_unblocked(),
+                                        hook::can_use_unblocked(),
+                                        hook::move_gun_anim_forced(),
+                                        hook::move2_gun_anim_forced(),
+                                        hook::onehand_flag_forced()
                                     );
                                 }
                             }

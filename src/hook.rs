@@ -149,6 +149,31 @@ const MOVE_BUILDER_RVA: u32 = 0x0360_8CA0;
 const MOVE_BUILDER_PROLOGUE: [u8; 16] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
 ];
+/// `bool DriveByMoveBuilder2(void* ctx, void* outQuery, u8* outHasGunAnim)` (`0x143606AC0`).
+/// Twin of `0x143608CA0` with 3 callers (`0x1436069E5`, `0x14360835D`, `0x143608E66`). Checks the
+/// exact same `CWeaponInfo` bits (`+0x351 & 0x80`, `+0x348 & 0x10`, `+0x34C & 0x20`) at
+/// `0x143606B8E..0x143606BB5` before setting `*outHasGunAnim = 1`.
+const MOVE_BUILDER2_RVA: u32 = 0x0360_6AC0;
+/// push r15/r14/r12/rsi/rdi/rbp/rbx; sub rsp, 0x140 (17 bytes, no RIP-rel).
+const MOVE_BUILDER2_PROLOGUE: [u8; 17] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x40, 0x01, 0x00,
+    0x00,
+];
+/// `void UpdatePedVehWeaponFlag(CPed* ped)` (`0x141A6F630`).
+/// Called by `TaskPlayerInVehicle` (`0x141A6F5F1`), `TaskAimGunVehicleDriveBy` (`0x1446C0EAB`,
+/// `0x1446C101B`), and `TaskInVehicleSeat` (`0x14158E450`, `0x14158EF86`). Sets
+/// `PedComponent71 + 0x54F |= 1` when aiming/firing in a vehicle, but aborts at `0x141A6F7B6`
+/// (`cmp eax, 2`) for 2H weapons.
+const VEH_WEAPON_FLAG_RVA: u32 = 0x01A6_F630;
+/// push rsi/rdi/rbp/rbx; sub rsp, 0x38; mov rdi, rcx; mov ecx, [rcx+0x9C] (17 bytes, no RIP-rel).
+const VEH_WEAPON_FLAG_PROLOGUE: [u8; 17] = [
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0xCF, 0x8B, 0x89, 0x9C, 0x00, 0x00,
+    0x00,
+];
+/// Helpers verified inside `UpdatePedVehWeaponFlag` (`0x141A6F737..0x141A6F77B`).
+const PED_PLAYER_INFO_RVA: u32 = 0x04DA_6540;
+const PLAYER_AIMING_A_RVA: u32 = 0x0089_E730;
+const PLAYER_AIMING_B_RVA: u32 = 0x0089_F280;
 /// Vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`),
 /// `GetSeatDriveByEntry` (`0x1451E0D00`), and `GetSeatDriveByLayoutHash` (`0x1450E18B0`):
 /// - `0x579F_FAC8` (`1470102216`): standard seated vehicle drive-by
@@ -220,6 +245,8 @@ static ORIGINAL_BUILD_ANIM_QUERY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CAN_USE_WEAPON: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CAN_START_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_MOVE_BUILDER: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_MOVE_BUILDER2: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_VEH_WEAPON_FLAG: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_VEH: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -243,6 +270,10 @@ static CAN_USE_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
 static CAN_START_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
 /// `DriveByMoveBuilder` (`0x143608CA0`) calls where `*outHasGunAnim` was forced to `1` for 2H guns.
 static MOVE_GUN_ANIM_FORCED: AtomicU32 = AtomicU32::new(0);
+/// `DriveByMoveBuilder2` (`0x143606AC0`) calls where `*outHasGunAnim` was forced to `1` for 2H guns.
+static MOVE2_GUN_ANIM_FORCED: AtomicU32 = AtomicU32::new(0);
+/// `UpdatePedVehWeaponFlag` (`0x141A6F630`) calls where `PedComponent71 + 0x54F |= 1` was restored for 2H guns.
+static ONEHAND_FLAG_FORCED: AtomicU32 = AtomicU32::new(0);
 /// Reentrancy guard for `can_start_driveby_hook`.
 static IN_CAN_START: AtomicBool = AtomicBool::new(false);
 /// Timestamp (`sys::now_ms()`) of the most recent `seat_clips_hook` override for the current vehicle.
@@ -421,6 +452,7 @@ fn bytes_match(rva: u32, sig: &[u8]) -> bool {
 }
 
 /// Replaces `expected` bytes at `rva` with `0x90` NOPs (idempotent if already NOPed).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 fn nop_verified(rva: u32, expected: &[u8]) -> bool {
     let addr = game_addr(rva);
     if !readable_range(addr, expected.len()) {
@@ -459,6 +491,11 @@ fn nop_verified(rva: u32, expected: &[u8]) -> bool {
         );
     }
     true
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+fn nop_verified(_rva: u32, _expected: &[u8]) -> bool {
+    false
 }
 
 /// Installs the detours once. Returns a line for the log.
@@ -606,6 +643,36 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: MOVE_BUILDER2_PROLOGUE is 17 bytes with no RIP-relative instructions; same ABI.
+    let move2_ok = bytes_match(MOVE_BUILDER2_RVA, &MOVE_BUILDER2_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    MOVE_BUILDER2_RVA,
+                    &MOVE_BUILDER2_PROLOGUE,
+                    driveby_move_builder2_hook as *const c_void,
+                    Some(&ORIGINAL_MOVE_BUILDER2),
+                )
+            },
+            Ok(Some(_))
+        );
+    // SAFETY: VEH_WEAPON_FLAG_PROLOGUE is 17 bytes with no RIP-relative instructions; same ABI.
+    let veh_wflag_ok = bytes_match(VEH_WEAPON_FLAG_RVA, &VEH_WEAPON_FLAG_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    VEH_WEAPON_FLAG_RVA,
+                    &VEH_WEAPON_FLAG_PROLOGUE,
+                    update_ped_veh_weapon_flag_hook as *const c_void,
+                    Some(&ORIGINAL_VEH_WEAPON_FLAG),
+                )
+            },
+            Ok(Some(_))
+        );
     // SAFETY: all 4 call sites verified to be `E8 rel32` targeting `0x1451E0E80` with
     // `(rcx = layoutTable, rdx = CVehicle*) -> DriveBySeatEntry*`.
     let table_calls = [
@@ -651,10 +718,10 @@ pub fn install() -> &'static str {
         driveby_ok,
         allowlist_ok,
         usable_gun_ok,
-        query_ok && can_use_ok && can_start_ok && move_ok && guards_ok,
+        query_ok && can_use_ok && can_start_ok && move_ok && move2_ok && veh_wflag_ok && guards_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 10-hook + 4-guard native car+bike drive-by anim pipeline)"
+            "installed (full 12-hook + 4-guard native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -683,25 +750,32 @@ pub fn table_driveby_borrowed() -> u32 {
     TABLE_DRIVEBY_BORROWED.load(Ordering::Relaxed)
 }
 
-/// Compact diagnostic snapshot `(comp71_flags, mode_544, seat_layout_724, db_e4)` for the player
-/// ped, used for one-shot per-vehicle logging when diagnosing bike/seat edge cases.
-pub fn diag_snapshot(ped: usize) -> (u32, u32, u32, u32) {
+/// Compact diagnostic snapshot `(veh_type, comp71_flags, mode_544, seat_layout_724, db_e4, p54f)`
+/// for the player ped + vehicle, used for one-shot per-vehicle logging when diagnosing bike/seat edge cases.
+pub fn diag_snapshot(ped: usize, veh: usize) -> (u8, u32, u32, u32, u32, u8) {
+    let veh_type = if is_canonical_user_ptr(veh) {
+        // SAFETY: `veh` is the live player vehicle (`CVehicle::m_vehicleType` at `+0xFA`).
+        unsafe { rd::<u8>(veh + 0xFA) }
+    } else {
+        0xFF
+    };
     if !is_canonical_user_ptr(ped) {
-        return (0, 0, 0, 0);
+        return (veh_type, 0, 0, 0, 0, 0);
     }
     // SAFETY: `ped` is the live player ped; `COMP71_SIG` and `PED_DRIVEBY_COMP_RVA` verified.
     unsafe {
         let entity_id = rd::<u32>(ped + ENTITY_ID);
         let comp71: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(COMP71_RVA));
         let c = comp71(entity_id);
-        let (flags, mode, seat_hash) = if is_canonical_user_ptr(c) {
+        let (flags, mode, seat_hash, p54f) = if is_canonical_user_ptr(c) {
             (
                 rd::<u32>(c + COMP71_FLAGS),
                 rd::<u32>(c + 0x544),
                 rd::<u32>(c + COMP71_SEAT_LAYOUT_HASH),
+                rd::<u8>(c + 0x54F),
             )
         } else {
-            (0, 0, 0)
+            (0, 0, 0, 0)
         };
         let get_db_comp: extern "C" fn(u32) -> usize =
             core::mem::transmute(game_addr(PED_DRIVEBY_COMP_RVA));
@@ -716,7 +790,7 @@ pub fn diag_snapshot(ped: usize) -> (u32, u32, u32, u32) {
         } else {
             0
         };
-        (flags, mode, seat_hash, db_e4)
+        (veh_type, flags, mode, seat_hash, db_e4, p54f)
     }
 }
 
@@ -754,6 +828,14 @@ pub fn can_start_unblocked() -> u32 {
 
 pub fn move_gun_anim_forced() -> u32 {
     MOVE_GUN_ANIM_FORCED.load(Ordering::Relaxed)
+}
+
+pub fn move2_gun_anim_forced() -> u32 {
+    MOVE2_GUN_ANIM_FORCED.load(Ordering::Relaxed)
+}
+
+pub fn onehand_flag_forced() -> u32 {
+    ONEHAND_FLAG_FORCED.load(Ordering::Relaxed)
 }
 
 /// Timestamp (`sys::now_ms()`) of the last `seat_clips_hook` override, or `0` if none since reset.
@@ -1393,6 +1475,100 @@ extern "C" fn driveby_move_builder_hook(
         }
     }
     res
+}
+
+extern "C" fn driveby_move_builder2_hook(
+    ctx: usize,
+    out_query: usize,
+    out_has_gun_anim: *mut u8,
+) -> u8 {
+    // SAFETY: ORIGINAL_MOVE_BUILDER2 is published before the entry is patched.
+    let original: extern "C" fn(usize, usize, *mut u8) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_MOVE_BUILDER2.load(Ordering::Relaxed)) };
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    if !enabled || out_has_gun_anim.is_null() {
+        return original(ctx, out_query, out_has_gun_anim);
+    }
+    let before = BORROWED.load(Ordering::Relaxed);
+    let res = original(ctx, out_query, out_has_gun_anim);
+    let borrowed_delta = BORROWED.load(Ordering::Relaxed) != before;
+    if res != 0 && borrowed_delta {
+        // SAFETY: `out_has_gun_anim` is the caller's non-null bool out-param written at `0x143606BB5`.
+        let cur = unsafe { *out_has_gun_anim };
+        if should_force_move_gun_anim(enabled, res, borrowed_delta, cur) {
+            unsafe { *out_has_gun_anim = 1 };
+            MOVE2_GUN_ANIM_FORCED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    res
+}
+
+/// Detour on `UpdatePedVehWeaponFlag` (`0x141A6F630`): when the local player is in a vehicle
+/// holding a 2H firearm (not unarmed `+0x351 & 0x80`) and actively aiming/firing, `0x141A6F7B6`
+/// (`cmp eax, 2`) aborts before setting `PedComponent71 + 0x54F |= 1`. Restores that flag using
+/// the exact same aiming/firing helpers (`0x144DA6540` -> `+0x10A8`, `0x14089E730`/`0x14089F280`).
+extern "C" fn update_ped_veh_weapon_flag_hook(ped: usize) {
+    // SAFETY: ORIGINAL_VEH_WEAPON_FLAG is published before the entry is patched.
+    let original: extern "C" fn(usize) =
+        unsafe { core::mem::transmute(ORIGINAL_VEH_WEAPON_FLAG.load(Ordering::Relaxed)) };
+    original(ped);
+
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    if !enabled || ped == 0 || ped != PLAYER.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `ped` is the live player ped; all helper RVAs & offsets verified in `0x141A6F630`.
+    unsafe {
+        let entity_id = rd::<u32>(ped + ENTITY_ID);
+        let comp71: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(COMP71_RVA));
+        let c = comp71(entity_id);
+        if !is_canonical_user_ptr(c) || !is_in_vehicle_flags(rd::<u32>(c + COMP71_FLAGS)) {
+            return;
+        }
+        if (rd::<u8>(c + 0x54F) & 1) != 0 {
+            return;
+        }
+        let get_wmgr: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(PED_WMGR_RVA));
+        let wmgr = get_wmgr(entity_id);
+        if !is_canonical_user_ptr(wmgr) {
+            return;
+        }
+        let eq = rd::<usize>(wmgr + 0x90);
+        if !is_canonical_user_ptr(eq) {
+            return;
+        }
+        let winfo = rd::<usize>(eq + 0x20);
+        if !is_canonical_user_ptr(winfo) {
+            return;
+        }
+        let anim_info = rd::<usize>(winfo + 0x28);
+        if !is_canonical_user_ptr(anim_info) {
+            return;
+        }
+        let winfo2 = rd::<usize>(anim_info + 0x10);
+        if !is_canonical_user_ptr(winfo2) || (rd::<u8>(winfo2 + 0x351) & 0x80) != 0 {
+            return;
+        }
+        let get_pinfo: extern "C" fn(u32) -> usize =
+            core::mem::transmute(game_addr(PED_PLAYER_INFO_RVA));
+        let pinfo = get_pinfo(entity_id);
+        if !is_canonical_user_ptr(pinfo) {
+            return;
+        }
+        let aim_ctrl = rd::<usize>(pinfo + 0x10A8);
+        if !is_canonical_user_ptr(aim_ctrl) {
+            return;
+        }
+        let check_a: extern "C" fn(usize, u8, u8, u32, u8, u8) -> u8 =
+            core::mem::transmute(game_addr(PLAYER_AIMING_A_RVA));
+        let check_b: extern "C" fn(usize, u8) -> u8 =
+            core::mem::transmute(game_addr(PLAYER_AIMING_B_RVA));
+        if check_a(aim_ctrl, 1, 1, 0, 1, 0) != 0 || check_b(aim_ctrl, 1) != 0 {
+            let flag_ptr = (c + 0x54F) as *mut u8;
+            *flag_ptr |= 1;
+            ONEHAND_FLAG_FORCED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {

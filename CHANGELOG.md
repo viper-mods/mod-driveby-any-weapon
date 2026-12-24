@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.3.3-beta.6
+
+- **Fixed: missing twin MoVE builder (`0x143606AC0`) & 2H vehicle-weapon hand-flag (`0x141A6F630`) blocking bike drive-by animations:**
+  - Disassembly of all 12 callers of `WeaponAnim_LookupSet` (`0x1409C9560`) and all `CWeaponInfo + 0x351`
+    hand-pose checks revealed two unhooked RAGE9 gates that still treated rifles/shotguns as 2H on bikes:
+    1. **`DriveByMoveBuilder2` (`0x143606AC0`)** — the exact twin of `DriveByMoveBuilder` (`0x143608CA0`,
+       which fixed cars in `beta.2`), called from 3 clipset/MoVE resolution sites (`0x1436069E5`,
+       `0x14360835D`, `0x143608E66`). It checks the same `CWeaponInfo` bits (`+0x351 & 0x80`,
+       `+0x348 & 0x10`, `+0x34C & 0x20`) at `0x143606B8E..0x143606BB5` and leaves `*outHasGunAnim = 0`
+       for 2H weapons, preventing its callers (`0x143608387`, `0x143608E73`) from clearing the extra
+       query tag `[outQuery + 0x10]` to match 1H pistols.
+    2. **`UpdatePedVehWeaponFlag` (`0x141A6F630`)** — called every tick by `TaskPlayerInVehicle`
+       (`0x141A6F5F1`), `TaskAimGunVehicleDriveBy` (`0x1446C0EAB`, `0x1446C101B`), and
+       `TaskInVehicleSeat` (`0x14158E450`, `0x14158EF86`). For 1H weapons, it sets
+       `PedComponent71 + 0x54F |= 1` when aiming/firing; for 2H weapons, it aborts early at
+       `0x141A6F7B6` (`cmp eax, 2`) without setting the flag.
+  - Added player-only, in-vehicle-only detours on both `0x143606AC0` and `0x141A6F630` (17-byte
+    verified prologues, zero RIP-relative bytes, zero `CWeaponInfo` mutation; cars, NPCs, and
+    on-foot behavior stay 100% untouched).
+  - Expanded one-shot fallback diagnostic logging with `vtype` (`CVehicle::m_vehicleType` `+0xFA`),
+    `p54f`, and all hook counters for immediate root-cause visibility if any bike edge case remains.
+
 ## v0.3.3-beta.5
 
 - **Fixed: motorcycles / bikes with `CSeatInfo + 0x28 == NULL` skipping `table_driveby_hook` (`0x1451E0E80`):**
