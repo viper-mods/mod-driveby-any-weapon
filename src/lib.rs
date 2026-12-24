@@ -264,6 +264,10 @@ struct State {
     logged_aim_fire_unblocked: u32,
     /// `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`) 2H->1H overrides logged.
     logged_two_handed_overridden: u32,
+    /// `DriveBy_CanUseClipSet` (`0x141466E70`) unblocks logged.
+    logged_can_use_clipset_unblocked: u32,
+    /// `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144706CB0`) `-1 -> 2` transitions logged.
+    logged_choose_state_forced: u32,
     /// Direct `sub_1451E0E80` clipset-streamer borrows already logged.
     logged_table_driveby_borrowed: u32,
     menu_open: bool,
@@ -317,6 +321,8 @@ impl State {
             logged_onehand_flag_forced: 0,
             logged_aim_fire_unblocked: 0,
             logged_two_handed_overridden: 0,
+            logged_can_use_clipset_unblocked: 0,
+            logged_choose_state_forced: 0,
             logged_table_driveby_borrowed: 0,
             menu_open: false,
             catalog: Vec::new(),
@@ -876,6 +882,24 @@ impl State {
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
+        let cuc_unblocked = hook::can_use_clipset_unblocked();
+        if cuc_unblocked > 0 && self.logged_can_use_clipset_unblocked == 0 {
+            self.logged_can_use_clipset_unblocked = cuc_unblocked;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: DriveBy_CanUseClipSet (0x141466E70) unblocked for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let cds_forced = hook::choose_state_forced();
+        if cds_forced > 0 && self.logged_choose_state_forced == 0 {
+            self.logged_choose_state_forced = cds_forced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: ChooseDriveByState (0x144706CB0) started CTaskVehicleGun (state 2) for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
         let tbl_borrowed = hook::table_driveby_borrowed();
         if tbl_borrowed > 0 && self.logged_table_driveby_borrowed == 0 {
             self.logged_table_driveby_borrowed = tbl_borrowed;
@@ -970,9 +994,9 @@ impl State {
                                         .unwrap_or("Other");
                                     let (veh_type, c71_flags, mode_544, seat_724, db_e4, p54f) =
                                         hook::diag_snapshot(me.entity().address(), veh_addr);
-                                    let (us_c, oh_c, af_r) = hook::raw_diag_counts();
+                                    let (us_c, oh_c, af_r, cuc_z, cds_c, oh_why) = hook::raw_diag_counts();
                                     viper::log!(
-                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, vtype={}, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, p54f={:#x}, brw={}, tbl_b={}, db_b={}, us={}/{}, cs={}, cu={}, m1={}, m2={}, oh={}/{}, af={}/{}, th={})",
+                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, vtype={}, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, p54f={:#x}, brw={}, tbl_b={}, db_b={}, us={}/{}, cs={}, cu={}, m1={}, m2={}, oh={}/{} why={:#x}, af={}/{}, th={}, cuc={}/{}, cds={}/{})",
                                         self.label_for(w),
                                         grp,
                                         pellets,
@@ -995,9 +1019,14 @@ impl State {
                                         hook::move2_gun_anim_forced(),
                                         hook::onehand_flag_forced(),
                                         oh_c,
+                                        oh_why,
                                         hook::aim_fire_unblocked(),
                                         af_r,
-                                        hook::two_handed_overridden()
+                                        hook::two_handed_overridden(),
+                                        hook::can_use_clipset_unblocked(),
+                                        cuc_z,
+                                        hook::choose_state_forced(),
+                                        cds_c
                                     );
                                 }
                             }

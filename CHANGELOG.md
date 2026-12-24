@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.3.3-beta.9
+
+- **Fixed: `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144706CB0`) & `DriveBy_CanUseClipSet` (`0x141466E70`) keeping motorcycle riders stuck in State 1 (both hands on handlebars):**
+  - Live `v0.3.3-beta.8` telemetry on a motorcycle (`vtype=7`, `us=0/0`, `oh=0/45`, `af=0/0`, `th=92`)
+    proved that `CTaskVehicleGun` (`0x14179F3F0`) never started on bikes (`th=92` came from the camera
+    helper `0x140BA4260`), leaving `CTaskPlayerDriveBy` (`0x1447008C0`) stuck in State 1 (idle / hands
+    on handlebars).
+  - Traced `CTaskVehicleGun` ctor (`0x141098690`) -> `CTaskPlayerDriveBy::State_1_OnUpdate`
+    (`0x144701820`) -> `ChooseDriveByState` (`0x144706CB0`) -> `DriveBy_CanUseClipSet` (`0x141466E70`),
+    which both Gate 4 (`0x142E61AA0`) and Gate 5 (`0x144707120`) call before transitioning to State 2
+    (`CTaskVehicleGun`).
+  - Added two player-only, in-vehicle-only detours (verified prologues, zero RIP-relative bytes):
+    1. `DriveBy_CanUseClipSet` (`0x141466E70`, 17-byte prologue): unblocks 2H firearms that pass
+       `DriveBy_HasSeatClips`.
+    2. `ChooseDriveByState` (`0x144706CB0`, 16-byte prologue): when the local player is in a vehicle
+       holding a firearm and actively aiming/firing yet `ChooseDriveByState` returns `-1`, returns `2`
+       (`State_DriveBy` -> starts `CTaskVehicleGun` so the right hand comes off the handlebars).
+  - Also updated `UpdatePedVehWeaponFlag` (`0x141A6F630`) hook to fall back from `[wmgr + 0x90]` to
+    `[wmgr + 0x88]` (matching `0x144707180`) and added `why`, `cuc`, and `cds` diagnostic counters.
+
 ## v0.3.3-beta.8
 
 - **Fixed: `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`) flagging 2H firearms inside `TaskPlayerDriveBy` & `TaskAimGunVehicleDriveBy`:**
