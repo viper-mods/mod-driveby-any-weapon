@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.3.3-beta.2
+
+- **Full 1-handed drive-by animation pipeline for 2H weapons & bikes (disassembly-verified):**
+  - Added a detour on `BuildWeaponAnimQuery` (`0x142C7A710`, 16-byte prologue): previously,
+    `0x142C7A799` read `weaponAnimInfo + 0x20` directly and wrote the raw rifle/shotgun key into
+    `[out + 0x14]` while `[out + 0x0C]` held the borrowed pistol anim set. Now, whenever
+    `lookup_hook` lends `PISTOL_ANIM_KEY` (`0xDF1F5308`) for the local player in a vehicle,
+    `[out + 0x14]` is also rewritten to `PISTOL_ANIM_KEY` so the 1H pistol aim/fire/recoil clips
+    resolve consistently.
+  - Added a detour on `DriveByMoveBuilder` (`0x143608CA0`, 16-byte prologue): whenever
+    `lookup_hook` lends `PISTOL_ANIM_KEY` during MoVE clipset construction, forces
+    `*out_has_gun_anim = 1` if 2H `CWeaponInfo` bits (`+0x348/+0x34C/+0x351`) suppressed it,
+    without mutating shared `CWeaponInfo` structs.
+  - Added detours on `InVehicle_CanUseWeapon` (`0x141466850`, 19-byte prologue, bypassing 2H flags
+    `0x71`/`0x55` for firearms that pass `DriveBy_HasSeatClips`) and `CanStartDriveBy`
+    (`0x1417A0950`, 16-byte prologue, unblocking bike/seat flag `0x2B` when `Ped_HasUsableDriveByGun`
+    holds) so `TaskPlayerInVehicle` enters native `TaskPlayerDriveBy` (191) ->
+    `TaskAimGunVehicleDriveBy` (18) instead of dropping to un-animated fallback bullets.
+  - All hot paths remain O(1) zero-syscall; NPCs and on-foot animations remain 100% untouched.
+
 ## v0.3.3-beta.1
 
 - **Native aiming, leaning, firing, recoil & muzzle-flash animations for all weapons in cars & bikes:**

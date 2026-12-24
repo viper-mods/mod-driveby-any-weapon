@@ -95,8 +95,43 @@ const PED_WMGR_RVA: u32 = 0x050E_1520;
 const PED_DRIVEBY_COMP_RVA: u32 = 0x04D9_F7C0;
 const DRIVEBY_STATE_FLAG_RVA: u32 = 0x0527_2F60;
 const PED_BLOCK_FLAG_RVA: u32 = 0x0098_B620;
+const WEAPON_HAS_FLAG_RVA: u32 = 0x050E_1330;
+const WEAPON_FLAG_FIREARM: u32 = 0x19;
 const PED_BLOCK_FLAG_HASH: u32 = 0x981F_195B;
 const DRIVEBY_COMP_INVALID_LAYOUT: u32 = 0x438A_CF8C;
+/// `void BuildWeaponAnimQuery(void* out, CPed* ped)` (`0x142C7A710`).
+/// Calls `WeaponAnim_LookupSet` at `0x142C7A776` (`[out+0x0C]`), then reads `weaponAnimInfo+0x20`
+/// directly into `[out+0x14]` (`0x142C7A799`), bypassing `lookup_hook`.
+const BUILD_ANIM_QUERY_RVA: u32 = 0x02C7_A710;
+/// push r14/rsi/rdi/rbp/rbx; sub rsp, 0x30; mov rsi, rcx; mov rdi, rdx (16 bytes, no RIP-rel).
+const BUILD_ANIM_QUERY_PROLOGUE: [u8; 16] = [
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE, 0x48, 0x89, 0xD7,
+];
+/// `bool InVehicle_CanUseWeapon(CPed* ped, CWeaponInfo* info, void* flags)` (`0x141466850`).
+/// Rejects 2H/restricted firearms via `CWeaponInfo::HasFlag(0x71)` / `HasFlag(0x55)` before
+/// `DriveBy_HasSeatClips` (`0x141466A93`).
+const CAN_USE_WEAPON_RVA: u32 = 0x0146_6850;
+/// push r15..rbx; sub rsp, 0xD8 (19 bytes, no RIP-rel).
+const CAN_USE_WEAPON_PROLOGUE: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xD8,
+    0x00, 0x00, 0x00,
+];
+/// `bool CanStartDriveBy(CPed* ped, u32 seatIdx, CVehicle* veh, i32 weaponIdx, u8 checkSeat)` (`0x1417A0950`).
+/// Called at `TaskPlayerInVehicle` (`0x141A7001B`) BEFORE `Ped_HasUsableDriveByGun` (`0x141A700D8`).
+const CAN_START_DRIVEBY_RVA: u32 = 0x017A_0950;
+/// push r15/r14/r12/rsi/rdi/rbp/rbx; sub rsp, 0x40; test rcx, rcx (17 bytes, no RIP-rel).
+const CAN_START_DRIVEBY_PROLOGUE: [u8; 17] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x85,
+    0xC9,
+];
+/// `bool DriveByMoveBuilder(void* ctx, void* outQuery, u8* outHasGunAnim)` (`0x143608CA0`).
+/// At `0x143608D8E..0x143608DAD`, checks `CWeaponInfo` bits `+0x351 & 0x80`, `+0x348 & 0x10`,
+/// `+0x34C & 0x20` before setting `*outHasGunAnim = 1`, then calls `WeaponAnim_LookupSet`.
+const MOVE_BUILDER_RVA: u32 = 0x0360_8CA0;
+/// push r15..rbx; sub rsp, 0x38 (16 bytes, no RIP-rel).
+const MOVE_BUILDER_PROLOGUE: [u8; 16] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+];
 /// Standard seated vehicle drive-by layout hash (`1470102216` = `0x579F_FAC8`, verified in
 /// `GetSeatDriveByEntry` `0x1451E0D57`, `GetSeatDriveByLayoutHash` `0x1450E1955`, and
 /// `TaskPlayerDriveBy` `0x140FE21B7`).
@@ -151,6 +186,10 @@ static ORIGINAL_SEAT_CLIPS: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_SEAT_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_SEAT_ALLOWLIST: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_USABLE_GUN: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_BUILD_ANIM_QUERY: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_CAN_USE_WEAPON: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_CAN_START_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_MOVE_BUILDER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
@@ -162,6 +201,16 @@ static SEAT_OVERRIDES: AtomicU32 = AtomicU32::new(0);
 static ALLOWLIST_OVERRIDES: AtomicU32 = AtomicU32::new(0);
 /// `Ped_HasUsableDriveByGun` (`0x14158F000`) calls unblocked when `CWeaponInfo` lacked flag `0xD7`.
 static USABLE_GUN_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
+/// `BuildWeaponAnimQuery` (`0x142C7A710`) calls where `[out+0x14]` was synced to `PISTOL_ANIM_KEY`.
+static QUERY_KEYS_SYNCED: AtomicU32 = AtomicU32::new(0);
+/// `InVehicle_CanUseWeapon` (`0x141466850`) calls unblocked for 2H firearms.
+static CAN_USE_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
+/// `CanStartDriveBy` (`0x1417A0950`) calls unblocked for seats/bikes with a usable drive-by gun.
+static CAN_START_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
+/// `DriveByMoveBuilder` (`0x143608CA0`) calls where `*outHasGunAnim` was forced to `1` for 2H guns.
+static MOVE_GUN_ANIM_FORCED: AtomicU32 = AtomicU32::new(0);
+/// Reentrancy guard for `can_start_driveby_hook`.
+static IN_CAN_START: AtomicBool = AtomicBool::new(false);
 /// Timestamp (`sys::now_ms()`) of the most recent `seat_clips_hook` override for the current vehicle.
 static LAST_SEAT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
 /// Most recent driver-enabled seat drive-by entry observed from `sub_1451E0D00`.
@@ -296,6 +345,28 @@ pub(crate) const fn should_unblock_usable_gun(
     real_result == 0 && enabled && ped_matches && in_vehicle
 }
 
+/// Pure decision for whether `build_anim_query_hook` (`0x142C7A710`) should rewrite `[out+0x14]`
+/// to `PISTOL_ANIM_KEY` after `lookup_hook` lent `PISTOL_ANIM_KEY` during the call.
+pub(crate) const fn should_sync_query_anim_key(
+    enabled: bool,
+    ped_matches: bool,
+    borrowed_delta: bool,
+    cur_key: u32,
+) -> bool {
+    enabled && ped_matches && borrowed_delta && cur_key != PISTOL_ANIM_KEY
+}
+
+/// Pure decision for whether `driveby_move_builder_hook` (`0x143608CA0`) should set
+/// `*out_has_gun_anim = 1` after `lookup_hook` lent `PISTOL_ANIM_KEY` during the call.
+pub(crate) const fn should_force_move_gun_anim(
+    enabled: bool,
+    builder_ok: u8,
+    borrowed_delta: bool,
+    cur_has_gun_anim: u8,
+) -> bool {
+    enabled && builder_ok != 0 && borrowed_delta && cur_has_gun_anim == 0
+}
+
 fn readable_range(addr: usize, len: usize) -> bool {
     if addr == 0 || len == 0 {
         return false;
@@ -400,20 +471,89 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: BUILD_ANIM_QUERY_PROLOGUE is 16 bytes with no RIP-relative instructions; same ABI.
+    let query_ok = bytes_match(BUILD_ANIM_QUERY_RVA, &BUILD_ANIM_QUERY_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    BUILD_ANIM_QUERY_RVA,
+                    &BUILD_ANIM_QUERY_PROLOGUE,
+                    build_anim_query_hook as *const c_void,
+                    Some(&ORIGINAL_BUILD_ANIM_QUERY),
+                )
+            },
+            Ok(Some(_))
+        );
+    // SAFETY: CAN_USE_WEAPON_PROLOGUE is 19 bytes with no RIP-relative instructions; same ABI.
+    let can_use_ok = bytes_match(CAN_USE_WEAPON_RVA, &CAN_USE_WEAPON_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    CAN_USE_WEAPON_RVA,
+                    &CAN_USE_WEAPON_PROLOGUE,
+                    in_vehicle_can_use_weapon_hook as *const c_void,
+                    Some(&ORIGINAL_CAN_USE_WEAPON),
+                )
+            },
+            Ok(Some(_))
+        );
+    // SAFETY: CAN_START_DRIVEBY_PROLOGUE is 17 bytes with no RIP-relative instructions; same ABI.
+    let can_start_ok = bytes_match(CAN_START_DRIVEBY_RVA, &CAN_START_DRIVEBY_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    CAN_START_DRIVEBY_RVA,
+                    &CAN_START_DRIVEBY_PROLOGUE,
+                    can_start_driveby_hook as *const c_void,
+                    Some(&ORIGINAL_CAN_START_DRIVEBY),
+                )
+            },
+            Ok(Some(_))
+        );
+    // SAFETY: MOVE_BUILDER_PROLOGUE is 16 bytes with no RIP-relative instructions; same ABI.
+    let move_ok = bytes_match(MOVE_BUILDER_RVA, &MOVE_BUILDER_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    MOVE_BUILDER_RVA,
+                    &MOVE_BUILDER_PROLOGUE,
+                    driveby_move_builder_hook as *const c_void,
+                    Some(&ORIGINAL_MOVE_BUILDER),
+                )
+            },
+            Ok(Some(_))
+        );
     LAYOUT_MGR_OK.store(
         bytes_match(LAYOUT_LOOKUP_RVA, &LAYOUT_LOOKUP_SIG),
         Ordering::Release,
     );
     READY.store(true, Ordering::Release);
-    match (seat_res, driveby_ok, allowlist_ok, usable_gun_ok) {
-        (Ok(Some(_)), true, true, true) => {
+    match (
+        seat_res,
+        driveby_ok,
+        allowlist_ok,
+        usable_gun_ok,
+        query_ok && can_use_ok && can_start_ok && move_ok,
+    ) {
+        (Ok(Some(_)), true, true, true, true) => {
+            "installed (full 9-hook native drive-by anim pipeline)"
+        }
+        (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
         }
-        (Ok(Some(_)), true, _, _) => "installed (lookup + seat-clips + seat-driveby)",
-        (Ok(Some(_)), false, _, _) => "installed (lookup + seat-clips)",
-        (Ok(None), true, _, _) => "installed (lookup + seat-driveby; seat-clips already hooked)",
-        (Ok(None), false, _, _) => "installed (lookup only; seat-clips already hooked)",
-        (Err(_), _, _, _) => "installed (lookup only; seat-clips prologue mismatch)",
+        (Ok(Some(_)), true, _, _, _) => "installed (lookup + seat-clips + seat-driveby)",
+        (Ok(Some(_)), false, _, _, _) => "installed (lookup + seat-clips)",
+        (Ok(None), true, _, _, _) => "installed (lookup + seat-driveby; seat-clips already hooked)",
+        (Ok(None), false, _, _, _) => "installed (lookup only; seat-clips already hooked)",
+        (Err(_), _, _, _, _) => "installed (lookup only; seat-clips prologue mismatch)",
     }
 }
 
@@ -441,6 +581,22 @@ pub fn allowlist_overrides() -> u32 {
 
 pub fn usable_gun_unblocked() -> u32 {
     USABLE_GUN_UNBLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn query_keys_synced() -> u32 {
+    QUERY_KEYS_SYNCED.load(Ordering::Relaxed)
+}
+
+pub fn can_use_unblocked() -> u32 {
+    CAN_USE_UNBLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn can_start_unblocked() -> u32 {
+    CAN_START_UNBLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn move_gun_anim_forced() -> u32 {
+    MOVE_GUN_ANIM_FORCED.load(Ordering::Relaxed)
 }
 
 /// Timestamp (`sys::now_ms()`) of the last `seat_clips_hook` override, or `0` if none since reset.
@@ -893,6 +1049,125 @@ extern "C" fn ped_has_usable_gun_hook(ped: usize) -> u8 {
         }
     }
     real
+}
+
+extern "C" fn build_anim_query_hook(out: usize, ped: usize) {
+    // SAFETY: ORIGINAL_BUILD_ANIM_QUERY is published before the entry is patched.
+    let original: extern "C" fn(usize, usize) =
+        unsafe { core::mem::transmute(ORIGINAL_BUILD_ANIM_QUERY.load(Ordering::Relaxed)) };
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    let ped_matches = enabled && ped != 0 && ped == PLAYER.load(Ordering::Relaxed);
+    if !ped_matches {
+        original(out, ped);
+        return;
+    }
+    let before = BORROWED.load(Ordering::Relaxed);
+    original(out, ped);
+    let borrowed_delta = BORROWED.load(Ordering::Relaxed) != before;
+    if borrowed_delta && is_canonical_user_ptr(out) {
+        // SAFETY: `out` is the query struct just populated by `0x142C7A710` (`+0x14` = animKey).
+        let cur_key = unsafe { rd::<u32>(out + 0x14) };
+        if should_sync_query_anim_key(enabled, ped_matches, borrowed_delta, cur_key) {
+            // SAFETY: `out + 0x14` is writable stack/caller memory just written at `0x142C7A7BD`.
+            unsafe { core::ptr::write_unaligned((out + 0x14) as *mut u32, PISTOL_ANIM_KEY) };
+            QUERY_KEYS_SYNCED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+extern "C" fn in_vehicle_can_use_weapon_hook(ped: usize, weapon_info: usize, flags: usize) -> u8 {
+    // SAFETY: ORIGINAL_CAN_USE_WEAPON is published before the entry is patched.
+    let original: extern "C" fn(usize, usize, usize) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_CAN_USE_WEAPON.load(Ordering::Relaxed)) };
+    let real = original(ped, weapon_info, flags);
+    if real != 0 {
+        return real;
+    }
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    let ped_matches = ped != 0 && ped == PLAYER.load(Ordering::Relaxed);
+    if enabled && ped_matches && is_canonical_user_ptr(weapon_info) && in_vehicle(ped) {
+        // SAFETY: `weapon_info` is the live `CWeaponInfo*` just checked by `0x141466850`;
+        // `0x1450E1330` is `CWeaponInfo::HasFlag` (flag `0x19` = firearm, verified at `0x14146694A`).
+        let ok = unsafe {
+            let has_flag: extern "C" fn(usize, u32) -> u8 =
+                core::mem::transmute(game_addr(WEAPON_HAS_FLAG_RVA));
+            if has_flag(weapon_info, WEAPON_FLAG_FIREARM) == 0 {
+                false
+            } else {
+                let anim_info = rd::<usize>(weapon_info + 0x28);
+                if !is_canonical_user_ptr(anim_info) || rd::<u32>(anim_info + ANIM_KEY) == 0 {
+                    false
+                } else {
+                    let has_seat_clips: extern "C" fn(usize, usize) -> u8 =
+                        core::mem::transmute(game_addr(SEAT_CLIPS_RVA));
+                    has_seat_clips(ped, anim_info) != 0
+                }
+            }
+        };
+        if ok {
+            CAN_USE_UNBLOCKED.fetch_add(1, Ordering::Relaxed);
+            return 1;
+        }
+    }
+    real
+}
+
+extern "C" fn can_start_driveby_hook(
+    ped: usize,
+    seat_idx: u32,
+    veh: usize,
+    weapon_idx: i32,
+    check_seat: u8,
+) -> u8 {
+    // SAFETY: ORIGINAL_CAN_START_DRIVEBY is published before the entry is patched.
+    let original: extern "C" fn(usize, u32, usize, i32, u8) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_CAN_START_DRIVEBY.load(Ordering::Relaxed)) };
+    let real = original(ped, seat_idx, veh, weapon_idx, check_seat);
+    if real != 0 {
+        return real;
+    }
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    let ped_matches = ped != 0 && veh != 0 && ped == PLAYER.load(Ordering::Relaxed);
+    if enabled && ped_matches && in_vehicle(ped) && !IN_CAN_START.swap(true, Ordering::AcqRel) {
+        // SAFETY: `USABLE_GUN_RVA` is hooked `Ped_HasUsableDriveByGun(ped)`.
+        let usable = unsafe {
+            let has_usable: extern "C" fn(usize) -> u8 =
+                core::mem::transmute(game_addr(USABLE_GUN_RVA));
+            has_usable(ped) != 0
+        };
+        IN_CAN_START.store(false, Ordering::Release);
+        if usable {
+            CAN_START_UNBLOCKED.fetch_add(1, Ordering::Relaxed);
+            return 1;
+        }
+    }
+    real
+}
+
+extern "C" fn driveby_move_builder_hook(
+    ctx: usize,
+    out_query: usize,
+    out_has_gun_anim: *mut u8,
+) -> u8 {
+    // SAFETY: ORIGINAL_MOVE_BUILDER is published before the entry is patched.
+    let original: extern "C" fn(usize, usize, *mut u8) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_MOVE_BUILDER.load(Ordering::Relaxed)) };
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    if !enabled || out_has_gun_anim.is_null() {
+        return original(ctx, out_query, out_has_gun_anim);
+    }
+    let before = BORROWED.load(Ordering::Relaxed);
+    let res = original(ctx, out_query, out_has_gun_anim);
+    let borrowed_delta = BORROWED.load(Ordering::Relaxed) != before;
+    if res != 0 && borrowed_delta {
+        // SAFETY: `out_has_gun_anim` is the caller's non-null bool out-param written at `0x143608DAD`.
+        let cur = unsafe { *out_has_gun_anim };
+        if should_force_move_gun_anim(enabled, res, borrowed_delta, cur) {
+            unsafe { *out_has_gun_anim = 1 };
+            MOVE_GUN_ANIM_FORCED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    res
 }
 
 extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {

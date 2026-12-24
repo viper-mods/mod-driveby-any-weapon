@@ -248,6 +248,14 @@ struct State {
     logged_allowlist_overrides: u32,
     /// `Ped_HasUsableDriveByGun` unblocks (non-0xD7 firearms) already logged.
     logged_usable_gun_unblocked: u32,
+    /// `BuildWeaponAnimQuery` `[out+0x14]` pistol-key syncs already logged.
+    logged_query_keys_synced: u32,
+    /// `InVehicle_CanUseWeapon` 2H firearm unblocks already logged.
+    logged_can_use_unblocked: u32,
+    /// `CanStartDriveBy` seat/bike unblocks already logged.
+    logged_can_start_unblocked: u32,
+    /// `DriveByMoveBuilder` `*out_has_gun_anim = 1` overrides already logged.
+    logged_move_gun_anim_forced: u32,
     menu_open: bool,
     catalog: Vec<WeaponModel>,
     open_groups: Vec<String>,
@@ -291,6 +299,10 @@ impl State {
             logged_driveby_borrowed: 0,
             logged_allowlist_overrides: 0,
             logged_usable_gun_unblocked: 0,
+            logged_query_keys_synced: 0,
+            logged_can_use_unblocked: 0,
+            logged_can_start_unblocked: 0,
+            logged_move_gun_anim_forced: 0,
             menu_open: false,
             catalog: Vec::new(),
             open_groups: Vec::new(),
@@ -772,6 +784,42 @@ impl State {
             self.ensure_catalog(g);
             viper::log!(
                 "driveby-any-weapon v{MOD_VERSION}: Ped_HasUsableDriveByGun unblocked for {} (bypassed CWeaponInfo flag 0xD7 -> native TaskPlayerDriveBy)",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let q_synced = hook::query_keys_synced();
+        if q_synced > 0 && self.logged_query_keys_synced == 0 {
+            self.logged_query_keys_synced = q_synced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: BuildWeaponAnimQuery [out+0x14] synced to 1H pistol key for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let can_use = hook::can_use_unblocked();
+        if can_use > 0 && self.logged_can_use_unblocked == 0 {
+            self.logged_can_use_unblocked = can_use;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: InVehicle_CanUseWeapon unblocked for 2H firearm {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let can_start = hook::can_start_unblocked();
+        if can_start > 0 && self.logged_can_start_unblocked == 0 {
+            self.logged_can_start_unblocked = can_start;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: CanStartDriveBy unblocked for seat/bike with {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let move_forced = hook::move_gun_anim_forced();
+        if move_forced > 0 && self.logged_move_gun_anim_forced == 0 {
+            self.logged_move_gun_anim_forced = move_forced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: DriveByMoveBuilder forced 1H gun anim flag for {}",
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
@@ -1820,5 +1868,18 @@ mod tests {
         assert!(!hook::should_unblock_usable_gun(true, false, true, 0));
         assert!(!hook::should_unblock_usable_gun(true, true, false, 0));
         assert!(!hook::should_unblock_usable_gun(false, true, true, 0));
+
+        // BuildWeaponAnimQuery [out+0x14] sync & DriveByMoveBuilder 1H gun-anim flag gates.
+        assert!(hook::should_sync_query_anim_key(true, true, true, 0x1234_5678));
+        assert!(!hook::should_sync_query_anim_key(true, true, true, 0xDF1F_5308));
+        assert!(!hook::should_sync_query_anim_key(true, true, false, 0x1234_5678));
+        assert!(!hook::should_sync_query_anim_key(true, false, true, 0x1234_5678));
+        assert!(!hook::should_sync_query_anim_key(false, true, true, 0x1234_5678));
+
+        assert!(hook::should_force_move_gun_anim(true, 1, true, 0));
+        assert!(!hook::should_force_move_gun_anim(true, 1, true, 1));
+        assert!(!hook::should_force_move_gun_anim(true, 0, true, 0));
+        assert!(!hook::should_force_move_gun_anim(true, 1, false, 0));
+        assert!(!hook::should_force_move_gun_anim(false, 1, true, 0));
     }
 }
