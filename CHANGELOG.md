@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.3.3-beta.7
+
+- **Fixed: `RequiresAimBeforeFire` (`0x14089EB10`) suppressing both `IsPlayerAimingInVehicle` (`0x14089E730`) and `IsPlayerFiringInVehicle` (`0x14089F280`) for 2H firearms on motorcycles (`vtype=7`):**
+  - Live `v0.3.3-beta.6` telemetry from a motorcycle (`vtype=7`, `c71=0x20`, `mode=1`,
+    `seat724=0xf5e3e048`, `db_e4=0x74d02303`, `seat_override=false`, `brw=452`, `cu=10`,
+    `m1=1`, `m2=8`) revealed `oh=0` and `p54f=0x0` even while holding fire — proving that
+    both `IsPlayerAimingInVehicle` (`0x14089E730`, 45 callers) and `IsPlayerFiringInVehicle`
+    (`0x14089F280`, 20 callers) were returning `0` on bikes.
+  - Disassembly of `0x14089E920`, `0x14089F280`, and `0x14089EB10` showed that `0x14089EB10`
+    checks `[CWeaponInfo + 0x351] & 0x20` and `[CWeaponInfo + 0x362] & 0x20` (`0x14089EB33..0x14089EB45`)
+    and returns `1` for 2H firearms before checking the player's drive-by control mode
+    (`0x1404E2710`). On bikes (`0x14089EFC0 == 1`), that immediately forces both
+    `IsPlayerAimingInVehicle` and `IsPlayerFiringInVehicle` to return `0`, keeping both hands
+    on the handlebars and preventing native drive-by shots.
+  - Added a player-only, in-vehicle-only detour on `0x14089EB10` (16-byte verified prologue,
+    zero RIP-relative bytes, zero `CWeaponInfo` mutation) that overrides `1 -> 0` for 2H firearms
+    carrying `+0x351 & 0x20` or `+0x362 & 0x20`, restoring native aim/fire input on bikes.
+
 ## v0.3.3-beta.6
 
 - **Fixed: missing twin MoVE builder (`0x143606AC0`) & 2H vehicle-weapon hand-flag (`0x141A6F630`) blocking bike drive-by animations:**

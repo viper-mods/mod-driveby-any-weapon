@@ -174,6 +174,19 @@ const VEH_WEAPON_FLAG_PROLOGUE: [u8; 17] = [
 const PED_PLAYER_INFO_RVA: u32 = 0x04DA_6540;
 const PLAYER_AIMING_A_RVA: u32 = 0x0089_E730;
 const PLAYER_AIMING_B_RVA: u32 = 0x0089_F280;
+/// `bool RequiresAimBeforeFire(void* aimCtrl)` (`0x14089EB10`).
+/// Called by both `IsPlayerAimingInVehicle` (`0x14089E920` -> `0x14089E994`) and
+/// `IsPlayerFiringInVehicle` (`0x14089F280` -> `0x14089F30F`). Checks `[CWeaponInfo + 0x351] & 0x20`
+/// and `[CWeaponInfo + 0x362] & 0x20` (`0x14089EB33..0x14089EB45`) and returns `1` for 2H guns,
+/// causing both `IsPlayerAimingInVehicle` and `IsPlayerFiringInVehicle` to return `0` on bikes
+/// (verified in `v0.3.3-beta.6` log: `vtype=7`, `oh=0`, `p54f=0x0` while holding fire).
+const AIM_FIRE_BLOCK_RVA: u32 = 0x0089_EB10;
+/// push r14/rsi/rdi/rbx; sub rsp, 0x28; mov rsi, [rcx+8]; mov rdi, rcx (16 bytes, no RIP-rel).
+const AIM_FIRE_BLOCK_PROLOGUE: [u8; 16] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x71, 0x08, 0x48, 0x89, 0xCF,
+];
+/// `WeaponAnimInfo* GetEquippedWeaponAnimInfo(CPed* ped, u8 slot)` (`0x144EDCC30`).
+const EQUIPPED_ANIM_INFO_RVA: u32 = 0x04ED_CC30;
 /// Vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`),
 /// `GetSeatDriveByEntry` (`0x1451E0D00`), and `GetSeatDriveByLayoutHash` (`0x1450E18B0`):
 /// - `0x579F_FAC8` (`1470102216`): standard seated vehicle drive-by
@@ -247,6 +260,7 @@ static ORIGINAL_CAN_START_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_MOVE_BUILDER: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_MOVE_BUILDER2: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_VEH_WEAPON_FLAG: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_AIM_FIRE_BLOCK: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_VEH: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -274,6 +288,8 @@ static MOVE_GUN_ANIM_FORCED: AtomicU32 = AtomicU32::new(0);
 static MOVE2_GUN_ANIM_FORCED: AtomicU32 = AtomicU32::new(0);
 /// `UpdatePedVehWeaponFlag` (`0x141A6F630`) calls where `PedComponent71 + 0x54F |= 1` was restored for 2H guns.
 static ONEHAND_FLAG_FORCED: AtomicU32 = AtomicU32::new(0);
+/// `RequiresAimBeforeFire` (`0x14089EB10`) calls unblocked (`1 -> 0`) for 2H firearms in vehicles.
+static AIM_FIRE_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
 /// Reentrancy guard for `can_start_driveby_hook`.
 static IN_CAN_START: AtomicBool = AtomicBool::new(false);
 /// Timestamp (`sys::now_ms()`) of the most recent `seat_clips_hook` override for the current vehicle.
@@ -673,6 +689,21 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: AIM_FIRE_BLOCK_PROLOGUE is 16 bytes with no RIP-relative instructions; same ABI.
+    let aim_fire_ok = bytes_match(AIM_FIRE_BLOCK_RVA, &AIM_FIRE_BLOCK_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    AIM_FIRE_BLOCK_RVA,
+                    &AIM_FIRE_BLOCK_PROLOGUE,
+                    aim_fire_block_hook as *const c_void,
+                    Some(&ORIGINAL_AIM_FIRE_BLOCK),
+                )
+            },
+            Ok(Some(_))
+        );
     // SAFETY: all 4 call sites verified to be `E8 rel32` targeting `0x1451E0E80` with
     // `(rcx = layoutTable, rdx = CVehicle*) -> DriveBySeatEntry*`.
     let table_calls = [
@@ -718,10 +749,17 @@ pub fn install() -> &'static str {
         driveby_ok,
         allowlist_ok,
         usable_gun_ok,
-        query_ok && can_use_ok && can_start_ok && move_ok && move2_ok && veh_wflag_ok && guards_ok,
+        query_ok
+            && can_use_ok
+            && can_start_ok
+            && move_ok
+            && move2_ok
+            && veh_wflag_ok
+            && aim_fire_ok
+            && guards_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 12-hook + 4-guard native car+bike drive-by anim pipeline)"
+            "installed (full 13-hook + 4-guard native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -836,6 +874,10 @@ pub fn move2_gun_anim_forced() -> u32 {
 
 pub fn onehand_flag_forced() -> u32 {
     ONEHAND_FLAG_FORCED.load(Ordering::Relaxed)
+}
+
+pub fn aim_fire_unblocked() -> u32 {
+    AIM_FIRE_UNBLOCKED.load(Ordering::Relaxed)
 }
 
 /// Timestamp (`sys::now_ms()`) of the last `seat_clips_hook` override, or `0` if none since reset.
@@ -1569,6 +1611,54 @@ extern "C" fn update_ped_veh_weapon_flag_hook(ped: usize) {
             ONEHAND_FLAG_FORCED.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Detour on `RequiresAimBeforeFire` (`0x14089EB10`): when the local player is in a vehicle
+/// holding a 2H firearm (`CWeaponInfo + 0x351 & 0x20` or `+0x362 & 0x20`), `0x14089EB10` returns
+/// `1` before checking the player's drive-by control mode, causing both `IsPlayerAimingInVehicle`
+/// (`0x14089E730`) and `IsPlayerFiringInVehicle` (`0x14089F280`) to return `0` on bikes.
+extern "C" fn aim_fire_block_hook(aim_ctrl: usize) -> u8 {
+    // SAFETY: ORIGINAL_AIM_FIRE_BLOCK is published before the entry is patched.
+    let original: extern "C" fn(usize) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_AIM_FIRE_BLOCK.load(Ordering::Relaxed)) };
+    let real = original(aim_ctrl);
+    if real == 0 {
+        return 0;
+    }
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    if !enabled || !is_canonical_user_ptr(aim_ctrl) {
+        return real;
+    }
+    // SAFETY: `aim_ctrl + 8` is `CPed*` (verified at `0x14089EB19`).
+    let ped = unsafe { rd::<usize>(aim_ctrl + 8) };
+    if ped == 0 || ped != PLAYER.load(Ordering::Relaxed) || !in_vehicle(ped) {
+        return real;
+    }
+    // SAFETY: `0x144EDCC30` (`GetEquippedWeaponAnimInfo`) and `0x1450E1330` (`HasFlag`) verified.
+    let should_unblock = unsafe {
+        let get_anim: extern "C" fn(usize, u8) -> usize =
+            core::mem::transmute(game_addr(EQUIPPED_ANIM_INFO_RVA));
+        let anim = get_anim(ped, 0);
+        if !is_canonical_user_ptr(anim) {
+            false
+        } else {
+            let winfo = rd::<usize>(anim + 0x10);
+            if !is_canonical_user_ptr(winfo) {
+                false
+            } else {
+                let has_flag: extern "C" fn(usize, u32) -> u8 =
+                    core::mem::transmute(game_addr(WEAPON_HAS_FLAG_RVA));
+                has_flag(winfo, WEAPON_FLAG_FIREARM) != 0
+                    && ((rd::<u8>(winfo + 0x351) & 0x20) != 0
+                        || (rd::<u8>(winfo + 0x362) & 0x20) != 0)
+            }
+        }
+    };
+    if should_unblock {
+        AIM_FIRE_UNBLOCKED.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    real
 }
 
 extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {

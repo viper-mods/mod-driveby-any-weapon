@@ -260,6 +260,8 @@ struct State {
     logged_move2_gun_anim_forced: u32,
     /// `UpdatePedVehWeaponFlag` (`0x141A6F630`) `PedComponent71 + 0x54F |= 1` restorations logged.
     logged_onehand_flag_forced: u32,
+    /// `RequiresAimBeforeFire` (`0x14089EB10`) 2H firearm unblocks logged.
+    logged_aim_fire_unblocked: u32,
     /// Direct `sub_1451E0E80` clipset-streamer borrows already logged.
     logged_table_driveby_borrowed: u32,
     menu_open: bool,
@@ -311,6 +313,7 @@ impl State {
             logged_move_gun_anim_forced: 0,
             logged_move2_gun_anim_forced: 0,
             logged_onehand_flag_forced: 0,
+            logged_aim_fire_unblocked: 0,
             logged_table_driveby_borrowed: 0,
             menu_open: false,
             catalog: Vec::new(),
@@ -852,6 +855,15 @@ impl State {
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
+        let af_unblocked = hook::aim_fire_unblocked();
+        if af_unblocked > 0 && self.logged_aim_fire_unblocked == 0 {
+            self.logged_aim_fire_unblocked = af_unblocked;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: RequiresAimBeforeFire (0x14089EB10) unblocked 2H bike/vehicle aim+fire for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
         let tbl_borrowed = hook::table_driveby_borrowed();
         if tbl_borrowed > 0 && self.logged_table_driveby_borrowed == 0 {
             self.logged_table_driveby_borrowed = tbl_borrowed;
@@ -947,7 +959,7 @@ impl State {
                                     let (veh_type, c71_flags, mode_544, seat_724, db_e4, p54f) =
                                         hook::diag_snapshot(me.entity().address(), veh_addr);
                                     viper::log!(
-                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, vtype={}, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, p54f={:#x}, brw={}, tbl_b={}, db_b={}, us={}, cs={}, cu={}, m1={}, m2={}, oh={})",
+                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, vtype={}, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, p54f={:#x}, brw={}, tbl_b={}, db_b={}, us={}, cs={}, cu={}, m1={}, m2={}, oh={}, af={})",
                                         self.label_for(w),
                                         grp,
                                         pellets,
@@ -967,7 +979,8 @@ impl State {
                                         hook::can_use_unblocked(),
                                         hook::move_gun_anim_forced(),
                                         hook::move2_gun_anim_forced(),
-                                        hook::onehand_flag_forced()
+                                        hook::onehand_flag_forced(),
+                                        hook::aim_fire_unblocked()
                                     );
                                 }
                             }
