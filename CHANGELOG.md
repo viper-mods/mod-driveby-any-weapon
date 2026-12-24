@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.3-beta.3
+
+- **Fixed: native aiming & shooting animations on motorcycles / bikes (cars already working in `beta.2`):**
+  - Expanded `seat_driveby_hook` (`0x1451E0D00`) from only `0x579F_FAC8` to all three RAGE9
+    vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`):
+    `0x579F_FAC8` (standard), `0x9B59_E553` (mode 2), and `0x77F4_B616` (mode 3).
+  - Fixed `is_valid_driver_driveby_info` to accept either primary (`+0x10`) OR alternate (`+0x14`)
+    MoVE clipset hashes (matching `GetDriveByClipSet` `0x140323F60`), preventing bikes/open seats
+    using `+0x14` from being misclassified as invalid and overwritten with a car entry.
+  - Fixed `scan_metadata_driveby_entries` stopping at `visited >= 64` (which previously only
+    scanned car layouts and exited before ever reaching motorcycle/bike `CVehicleDriveByInfo`
+    entries in `CVehicleMetadataMgr`): raised the one-shot scan cap to 1024 entries and also
+    included `table + 0x30` (`0x9B59_E553`) and `table + 0x38` (`0x77F4_B616`) slots.
+  - Keyed the 8-slot lock-free layout cache by `(seat_layout_hash, layout_hash)` and prevented
+    `seat_driveby_hook` from prematurely lending a car entry to a bike before its one-shot
+    verified bike scan completes.
+
 ## v0.3.3-beta.2
 
 - **Full 1-handed drive-by animation pipeline for 2H weapons & bikes (disassembly-verified):**

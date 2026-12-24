@@ -1827,6 +1827,29 @@ mod tests {
         assert!(!hook::should_borrow_driveby_entry(
             true, true, std_hash, true, cached, false, true
         ));
+        // All three RAGE9 vehicle drive-by layout hashes (`0x1452DD750`) must match.
+        assert!(hook::is_vehicle_driveby_layout_hash(hook::LAYOUT_HASH_STANDARD_SEAT));
+        assert!(hook::is_vehicle_driveby_layout_hash(hook::LAYOUT_HASH_MODE2_SEAT));
+        assert!(hook::is_vehicle_driveby_layout_hash(hook::LAYOUT_HASH_MODE3_SEAT));
+        assert!(!hook::is_vehicle_driveby_layout_hash(0x57A0_02C8));
+        assert!(hook::should_borrow_driveby_entry(
+            true,
+            true,
+            hook::LAYOUT_HASH_MODE2_SEAT,
+            true,
+            cached,
+            false,
+            false
+        ));
+        assert!(hook::should_borrow_driveby_entry(
+            true,
+            true,
+            hook::LAYOUT_HASH_MODE3_SEAT,
+            true,
+            cached,
+            false,
+            false
+        ));
         // Wrong layout hash (including the old beta.3 typo 0x57A0_02C8) must never match.
         assert!(!hook::should_borrow_driveby_entry(
             true, true, 0x57A0_02C8, true, cached, true, false

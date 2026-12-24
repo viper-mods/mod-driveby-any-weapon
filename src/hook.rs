@@ -132,10 +132,21 @@ const MOVE_BUILDER_RVA: u32 = 0x0360_8CA0;
 const MOVE_BUILDER_PROLOGUE: [u8; 16] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
 ];
-/// Standard seated vehicle drive-by layout hash (`1470102216` = `0x579F_FAC8`, verified in
-/// `GetSeatDriveByEntry` `0x1451E0D57`, `GetSeatDriveByLayoutHash` `0x1450E1955`, and
-/// `TaskPlayerDriveBy` `0x140FE21B7`).
+/// Vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`),
+/// `GetSeatDriveByEntry` (`0x1451E0D00`), and `GetSeatDriveByLayoutHash` (`0x1450E18B0`):
+/// - `0x579F_FAC8` (`1470102216`): standard seated vehicle drive-by
+/// - `0x9B59_E553`: mode-2 (`PedComponent71 + 0x544 == 2`) vehicle/bike/mount drive-by (`table + 0x30`)
+/// - `0x77F4_B616`: mode-3 (`PedComponent71 + 0x544 == 3`) leaning/hanging drive-by (`table + 0x38`)
 pub(crate) const LAYOUT_HASH_STANDARD_SEAT: u32 = 0x579F_FAC8;
+pub(crate) const LAYOUT_HASH_MODE2_SEAT: u32 = 0x9B59_E553;
+pub(crate) const LAYOUT_HASH_MODE3_SEAT: u32 = 0x77F4_B616;
+
+/// Pure check matching `IsVehicleDriveByLayout` (`0x1452DD750`).
+pub(crate) const fn is_vehicle_driveby_layout_hash(layout_hash: u32) -> bool {
+    layout_hash == LAYOUT_HASH_STANDARD_SEAT
+        || layout_hash == LAYOUT_HASH_MODE2_SEAT
+        || layout_hash == LAYOUT_HASH_MODE3_SEAT
+}
 /// `CVehicleMetadataMgr` layout table lookup helper (`0x1451E0DB0`), used to verify the
 /// `LAYOUT_MGR_RVA` / `LAYOUT_POOL_BASE_RVA` globals for cold-start bike bootstrapping.
 const LAYOUT_LOOKUP_RVA: u32 = 0x051E_0DB0;
@@ -153,6 +164,8 @@ const ENTRY_INFO_OFFSET: usize = 0x10;
 const DRIVEBY_INFO_LAYOUT_ID_OFFSET: usize = 0x08;
 /// Offset of the primary MoVE clipset hash (`u32`) inside `CVehicleDriveByInfo` (`0x140323FA2`).
 const DRIVEBY_INFO_CLIPSET_OFFSET: usize = 0x10;
+/// Offset of the alternate MoVE clipset hash (`u32`) inside `CVehicleDriveByInfo` (`0x140323F80`).
+const DRIVEBY_INFO_ALT_CLIPSET_OFFSET: usize = 0x14;
 /// Offset of the `u32` seat drive-by flags inside `CVehicleDriveByInfo`:
 /// - `*(u32*)(info + 0x18) & 0x0400_0008 == 0x08` aborts `TaskPlayerDriveBy` (`0x140FE21CD`)
 /// - `*(u8*)(info + 0x19) & 0x40` disables driver drive-by (`0x141466F89`)
@@ -177,9 +190,9 @@ const ENTITY_ID: usize = 0x9C;
 /// The pistol's animation key: its set has drive-by clips for standard vehicle seats.
 const PISTOL_ANIM_KEY: u32 = 0xDF1F_5308;
 const ANIM_KEY: usize = 0x20;
-/// Number of distinct vehicle seat-layout hashes cached with their own live-verified
+/// Number of distinct `(seat_layout_hash, layout_hash)` pairs cached with their own live-verified
 /// `DriveBySeatEntry*` (keeps cars, bikes, boats, etc. isolated so a car entry never poisons a bike).
-const LAYOUT_CACHE_SLOTS: usize = 4;
+const LAYOUT_CACHE_SLOTS: usize = 8;
 
 static ORIGINAL_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_SEAT_CLIPS: AtomicUsize = AtomicUsize::new(0);
@@ -287,7 +300,7 @@ pub(crate) const fn is_valid_driver_driveby_info(
         && !task_blocked_b
 }
 
-/// Pure decision for whether `seat_driveby_hook` should substitute the cached verified car/seat
+/// Pure decision for whether `seat_driveby_hook` should substitute a cached verified
 /// `DriveBySeatEntry*` for the player's current vehicle seat (enabling real aiming/shooting
 /// animations on bikes/seats whose own layout lacks drive-by clips or disables driver drive-by).
 pub(crate) const fn should_borrow_driveby_entry(
@@ -301,7 +314,7 @@ pub(crate) const fn should_borrow_driveby_entry(
 ) -> bool {
     enabled
         && ped_matches
-        && layout_hash == LAYOUT_HASH_STANDARD_SEAT
+        && is_vehicle_driveby_layout_hash(layout_hash)
         && in_vehicle
         && cached_entry != 0
         && (force_borrow || !real_entry_valid)
@@ -645,33 +658,47 @@ fn ped_vehicle_layout(ped: usize) -> (bool, u32) {
     }
 }
 
-/// O(1) lookup in the per-seat-layout-hash verified `DriveBySeatEntry*` cache.
-fn layout_cache_get(seat_layout_hash: u32) -> usize {
+/// Mixes `seat_layout_hash` (`PedComponent71 + 0x724`) and `layout_hash` (`0x579FFAC8` /
+/// `0x9B59E553` / `0x77F4B616`) into a non-zero cache key.
+#[inline]
+const fn layout_cache_key(seat_layout_hash: u32, layout_hash: u32) -> u32 {
+    let k = seat_layout_hash ^ layout_hash.rotate_left(13);
+    if k == 0 {
+        seat_layout_hash | 1
+    } else {
+        k
+    }
+}
+
+/// O(1) lookup in the per-`(seat_layout_hash, layout_hash)` verified `DriveBySeatEntry*` cache.
+fn layout_cache_get(seat_layout_hash: u32, layout_hash: u32) -> usize {
     if seat_layout_hash == 0 {
         return 0;
     }
+    let key = layout_cache_key(seat_layout_hash, layout_hash);
     for i in 0..LAYOUT_CACHE_SLOTS {
-        if LAYOUT_CACHE_KEYS[i].load(Ordering::Acquire) == seat_layout_hash {
+        if LAYOUT_CACHE_KEYS[i].load(Ordering::Acquire) == key {
             return LAYOUT_CACHE_VALS[i].load(Ordering::Acquire);
         }
     }
     0
 }
 
-/// Stores a live-verified `DriveBySeatEntry*` for `seat_layout_hash` in the 4-slot lock-free cache.
-fn layout_cache_put(seat_layout_hash: u32, entry: usize) {
+/// Stores a live-verified `DriveBySeatEntry*` for `(seat_layout_hash, layout_hash)`.
+fn layout_cache_put(seat_layout_hash: u32, layout_hash: u32, entry: usize) {
     if seat_layout_hash == 0 || entry == 0 {
         return;
     }
+    let key = layout_cache_key(seat_layout_hash, layout_hash);
     for i in 0..LAYOUT_CACHE_SLOTS {
         let k = LAYOUT_CACHE_KEYS[i].load(Ordering::Acquire);
-        if k == seat_layout_hash {
+        if k == key {
             LAYOUT_CACHE_VALS[i].store(entry, Ordering::Release);
             return;
         }
         if k == 0
             && LAYOUT_CACHE_KEYS[i]
-                .compare_exchange(0, seat_layout_hash, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
             LAYOUT_CACHE_VALS[i].store(entry, Ordering::Release);
@@ -753,9 +780,10 @@ fn is_entry_valid_driver_info_fast(entry: usize) -> bool {
     }
     // SAFETY: `info` is RAGE9's own `CVehicleDriveByInfo*` inside static `vehiclelayouts.meta`.
     let layout_id = unsafe { rd::<u32>(info + DRIVEBY_INFO_LAYOUT_ID_OFFSET) };
-    let clip_set_hash = unsafe { rd::<u32>(info + DRIVEBY_INFO_CLIPSET_OFFSET) };
+    let primary_clip = unsafe { rd::<u32>(info + DRIVEBY_INFO_CLIPSET_OFFSET) };
+    let alt_clip = unsafe { rd::<u32>(info + DRIVEBY_INFO_ALT_CLIPSET_OFFSET) };
     let flags_u32 = unsafe { rd::<u32>(info + DRIVEBY_INFO_FLAGS_U32_OFFSET) };
-    is_valid_driver_driveby_info(info, flags_u32, layout_id, clip_set_hash)
+    is_valid_driver_driveby_info(info, flags_u32, layout_id, primary_clip | alt_clip)
 }
 
 /// Checked validation using `VirtualQueryEx`, used ONLY during the one-shot cold-start
@@ -771,14 +799,16 @@ fn is_entry_valid_driver_info_checked(entry: usize) -> bool {
     }
     // SAFETY: `info` is readable `CVehicleDriveByInfo*` inside static `vehiclelayouts.meta`.
     let layout_id = unsafe { rd::<u32>(info + DRIVEBY_INFO_LAYOUT_ID_OFFSET) };
-    let clip_set_hash = unsafe { rd::<u32>(info + DRIVEBY_INFO_CLIPSET_OFFSET) };
+    let primary_clip = unsafe { rd::<u32>(info + DRIVEBY_INFO_CLIPSET_OFFSET) };
+    let alt_clip = unsafe { rd::<u32>(info + DRIVEBY_INFO_ALT_CLIPSET_OFFSET) };
     let flags_u32 = unsafe { rd::<u32>(info + DRIVEBY_INFO_FLAGS_U32_OFFSET) };
-    is_valid_driver_driveby_info(info, flags_u32, layout_id, clip_set_hash)
+    is_valid_driver_driveby_info(info, flags_u32, layout_id, primary_clip | alt_clip)
 }
 
 /// Visits valid driver-enabled `DriveBySeatEntry*` pointers in `CVehicleMetadataMgr` (matching
-/// `sub_1451E0DB0` + `sub_1451E0E80`), stopping as soon as `visitor` returns `true`.
-/// Enables cold-start bike drive-by animations even if the player never entered a car first.
+/// `sub_1451E0DB0` + `sub_1451E0E80`, plus `table + 0x30` mode-2 and `table + 0x38` mode-3 slots),
+/// stopping as soon as `visitor` returns `true`. Runs at most once per unique vehicle seat layout
+/// so bikes/motorcycles find a real bike `CVehicleDriveByInfo` beyond the first 64 car layouts.
 fn scan_metadata_driveby_entries<F: FnMut(usize) -> bool>(mut visitor: F) -> bool {
     if !LAYOUT_MGR_OK.load(Ordering::Acquire) {
         return false;
@@ -816,15 +846,22 @@ fn scan_metadata_driveby_entries<F: FnMut(usize) -> bool>(mut visitor: F) -> boo
         if active == 0 {
             continue;
         }
-        // `0x1451E0F6F`: default `DriveBySeatEntry*` at `table + 0x28`.
-        let default_entry = unsafe { rd::<usize>(table + 0x28) };
-        if is_entry_valid_driver_info_checked(default_entry) {
-            visited += 1;
-            if visitor(default_entry) {
-                return true;
-            }
-            if visited >= 64 {
-                return false;
+        // Check `table + 0x28` (standard), `table + 0x30` (mode-2 `0x9B59E553`), and
+        // `table + 0x38` (mode-3 `0x77F4B616`).
+        let slot_entries = [
+            unsafe { rd::<usize>(table + 0x28) },
+            unsafe { rd::<usize>(table + 0x30) },
+            unsafe { rd::<usize>(table + 0x38) },
+        ];
+        for &entry in &slot_entries {
+            if is_entry_valid_driver_info_checked(entry) {
+                visited += 1;
+                if visitor(entry) {
+                    return true;
+                }
+                if visited >= 1024 {
+                    return false;
+                }
             }
         }
         // `0x1451E0EA1`: seat-keyed `(u64, DriveBySeatEntry*)` pairs at `table + 0x60` (count `u16` at `+0x68`).
@@ -833,12 +870,12 @@ fn scan_metadata_driveby_entries<F: FnMut(usize) -> bool>(mut visitor: F) -> boo
         if pair_count > 0 && readable_range(pairs, pair_count * 16) {
             for j in 0..pair_count {
                 let entry = unsafe { rd::<usize>(pairs + j * 16 + 8) };
-                if entry != default_entry && is_entry_valid_driver_info_checked(entry) {
+                if entry != slot_entries[0] && is_entry_valid_driver_info_checked(entry) {
                     visited += 1;
                     if visitor(entry) {
                         return true;
                     }
-                    if visited >= 64 {
+                    if visited >= 1024 {
                         return false;
                     }
                 }
@@ -881,8 +918,8 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
         unsafe { core::mem::transmute(ORIGINAL_SEAT_DRIVEBY.load(Ordering::Relaxed)) };
     let real = original(ped, layout_hash, seat_info);
 
-    // O(1) fast exit for non-standard layout hashes (zero memory reads, zero syscalls).
-    if layout_hash != LAYOUT_HASH_STANDARD_SEAT {
+    // O(1) fast exit for non-vehicle drive-by layout hashes (zero memory reads, zero syscalls).
+    if !is_vehicle_driveby_layout_hash(layout_hash) {
         return real;
     }
 
@@ -891,6 +928,7 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
         // Harvest a driver-enabled standard-seat entry from ambient NPCs until one is live-verified,
         // using zero-syscall pointer checks. Once verified, non-player peds do 0 pointer reads.
         if real != 0
+            && layout_hash == LAYOUT_HASH_STANDARD_SEAT
             && !CACHED_VERIFIED.load(Ordering::Relaxed)
             && is_entry_valid_driver_info_fast(real)
         {
@@ -920,7 +958,7 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
 
     let real_valid = is_entry_valid_driver_info_fast(real);
     if real_valid {
-        if !CACHED_VERIFIED.load(Ordering::Relaxed) {
+        if !CACHED_VERIFIED.load(Ordering::Relaxed) && layout_hash == LAYOUT_HASH_STANDARD_SEAT {
             CANDIDATE_DRIVEBY_ENTRY.store(real, Ordering::Release);
         }
         return real;
@@ -928,11 +966,16 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
 
     let (in_veh, seat_layout_hash) = ped_vehicle_layout(ped);
     if in_veh {
-        let by_layout = layout_cache_get(seat_layout_hash);
+        // Prefer an entry already live-verified for THIS exact `(seat_layout_hash, layout_hash)`;
+        // only fall back to the global car cache if the per-session scan has already run so a bike
+        // doesn't prematurely receive a car entry before `seat_clips_hook` finds a bike entry.
+        let by_layout = layout_cache_get(seat_layout_hash, layout_hash);
         let cached = if by_layout != 0 {
             by_layout
-        } else {
+        } else if SESSION_SCAN_DONE.load(Ordering::Acquire) {
             ensure_cached_driveby_entry()
+        } else {
+            0
         };
         if should_borrow_driveby_entry(enabled, true, layout_hash, true, cached, force, false) {
             DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
@@ -1205,11 +1248,16 @@ extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
                 // 1. Try a previously verified entry for THIS exact seat_layout_hash (or fallback
                 //    cached entry) via a one-shot native retry.
                 let preferred = {
-                    let by_layout = layout_cache_get(seat_layout_hash);
-                    if by_layout != 0 {
-                        by_layout
+                    let by_std = layout_cache_get(seat_layout_hash, LAYOUT_HASH_STANDARD_SEAT);
+                    if by_std != 0 {
+                        by_std
                     } else {
-                        ensure_cached_driveby_entry()
+                        let by_m2 = layout_cache_get(seat_layout_hash, LAYOUT_HASH_MODE2_SEAT);
+                        if by_m2 != 0 {
+                            by_m2
+                        } else {
+                            ensure_cached_driveby_entry()
+                        }
                     }
                 };
                 if preferred != 0
@@ -1221,7 +1269,8 @@ extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
                     let retry = original(ped, info);
                     if retry != 0 {
                         CACHED_VERIFIED.store(true, Ordering::Release);
-                        layout_cache_put(seat_layout_hash, preferred);
+                        layout_cache_put(seat_layout_hash, LAYOUT_HASH_STANDARD_SEAT, preferred);
+                        layout_cache_put(seat_layout_hash, LAYOUT_HASH_MODE2_SEAT, preferred);
                         DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
                         return retry;
                     }
@@ -1245,7 +1294,8 @@ extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
                     });
                     if verified_entry != 0 {
                         SESSION_DRIVEBY_ENTRY.store(verified_entry, Ordering::Release);
-                        layout_cache_put(seat_layout_hash, verified_entry);
+                        layout_cache_put(seat_layout_hash, LAYOUT_HASH_STANDARD_SEAT, verified_entry);
+                        layout_cache_put(seat_layout_hash, LAYOUT_HASH_MODE2_SEAT, verified_entry);
                         if !CACHED_VERIFIED.load(Ordering::Relaxed) {
                             CACHED_DRIVEBY_ENTRY.store(verified_entry, Ordering::Release);
                             CACHED_VERIFIED.store(true, Ordering::Release);
