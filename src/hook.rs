@@ -187,6 +187,16 @@ const AIM_FIRE_BLOCK_PROLOGUE: [u8; 16] = [
 ];
 /// `WeaponAnimInfo* GetEquippedWeaponAnimInfo(CPed* ped, u8 slot)` (`0x144EDCC30`).
 const EQUIPPED_ANIM_INFO_RVA: u32 = 0x04ED_CC30;
+/// `bool IsPedHoldingTwoHandedWeapon(CPed* taggedPed)` (`0x140C455C0`).
+/// Masks `rcx & !0xF`, reads `WeaponAnimInfo + 0x110/+0x118`, and returns `1` when
+/// `([+0x1C] & ~1) == 2` (2H weapon). Called by `TaskPlayerDriveBy` (`0x1417A0360`),
+/// `TaskAimGunVehicleDriveBy` (`0x1446CDF04`), `0x140BA4355`, and `0x14473D273`.
+const IS_TWO_HANDED_RVA: u32 = 0x00C4_55C0;
+/// sub rsp, 0x28; and rcx, -0x10; mov rax, [rcx+0x20]; mov edx, [rcx+0x9C] (18 bytes, no RIP-rel).
+const IS_TWO_HANDED_PROLOGUE: [u8; 18] = [
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xE1, 0xF0, 0x48, 0x8B, 0x41, 0x20, 0x8B, 0x91, 0x9C, 0x00,
+    0x00, 0x00,
+];
 /// Vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`),
 /// `GetSeatDriveByEntry` (`0x1451E0D00`), and `GetSeatDriveByLayoutHash` (`0x1450E18B0`):
 /// - `0x579F_FAC8` (`1470102216`): standard seated vehicle drive-by
@@ -261,6 +271,7 @@ static ORIGINAL_MOVE_BUILDER: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_MOVE_BUILDER2: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_VEH_WEAPON_FLAG: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_AIM_FIRE_BLOCK: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_IS_TWO_HANDED: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_VEH: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -290,6 +301,12 @@ static MOVE2_GUN_ANIM_FORCED: AtomicU32 = AtomicU32::new(0);
 static ONEHAND_FLAG_FORCED: AtomicU32 = AtomicU32::new(0);
 /// `RequiresAimBeforeFire` (`0x14089EB10`) calls unblocked (`1 -> 0`) for 2H firearms in vehicles.
 static AIM_FIRE_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
+/// `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`) calls overridden (`1 -> 0`) for player in vehicle.
+static TWO_HANDED_OVERRIDDEN: AtomicU32 = AtomicU32::new(0);
+/// Raw call counters for player-in-vehicle diagnostics (`Ped_HasUsableDriveByGun`, `UpdatePedVehWeaponFlag`, `RequiresAimBeforeFire==1`).
+static USABLE_GUN_CALLS: AtomicU32 = AtomicU32::new(0);
+static VEH_WFLAG_CALLS: AtomicU32 = AtomicU32::new(0);
+static AIM_FIRE_RAW_ONES: AtomicU32 = AtomicU32::new(0);
 /// Reentrancy guard for `can_start_driveby_hook`.
 static IN_CAN_START: AtomicBool = AtomicBool::new(false);
 /// Timestamp (`sys::now_ms()`) of the most recent `seat_clips_hook` override for the current vehicle.
@@ -704,6 +721,21 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: IS_TWO_HANDED_PROLOGUE is 18 bytes with no RIP-relative instructions; same ABI.
+    let two_handed_ok = bytes_match(IS_TWO_HANDED_RVA, &IS_TWO_HANDED_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    IS_TWO_HANDED_RVA,
+                    &IS_TWO_HANDED_PROLOGUE,
+                    is_two_handed_hook as *const c_void,
+                    Some(&ORIGINAL_IS_TWO_HANDED),
+                )
+            },
+            Ok(Some(_))
+        );
     // SAFETY: all 4 call sites verified to be `E8 rel32` targeting `0x1451E0E80` with
     // `(rcx = layoutTable, rdx = CVehicle*) -> DriveBySeatEntry*`.
     let table_calls = [
@@ -756,10 +788,11 @@ pub fn install() -> &'static str {
             && move2_ok
             && veh_wflag_ok
             && aim_fire_ok
+            && two_handed_ok
             && guards_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 13-hook + 4-guard native car+bike drive-by anim pipeline)"
+            "installed (full 14-hook + 4-guard native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -878,6 +911,18 @@ pub fn onehand_flag_forced() -> u32 {
 
 pub fn aim_fire_unblocked() -> u32 {
     AIM_FIRE_UNBLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn two_handed_overridden() -> u32 {
+    TWO_HANDED_OVERRIDDEN.load(Ordering::Relaxed)
+}
+
+pub fn raw_diag_counts() -> (u32, u32, u32) {
+    (
+        USABLE_GUN_CALLS.load(Ordering::Relaxed),
+        VEH_WFLAG_CALLS.load(Ordering::Relaxed),
+        AIM_FIRE_RAW_ONES.load(Ordering::Relaxed),
+    )
 }
 
 /// Timestamp (`sys::now_ms()`) of the last `seat_clips_hook` override, or `0` if none since reset.
@@ -1381,12 +1426,15 @@ extern "C" fn ped_has_usable_gun_hook(ped: usize) -> u8 {
     // SAFETY: ORIGINAL_USABLE_GUN is published before the entry is patched.
     let original: extern "C" fn(usize) -> u8 =
         unsafe { core::mem::transmute(ORIGINAL_USABLE_GUN.load(Ordering::Relaxed)) };
+    let ped_matches = ped != 0 && ped == PLAYER.load(Ordering::Relaxed);
+    if ped_matches && ENABLED.load(Ordering::Relaxed) {
+        USABLE_GUN_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     let real = original(ped);
     if real != 0 {
         return real;
     }
     let enabled = ENABLED.load(Ordering::Relaxed);
-    let ped_matches = ped != 0 && ped == PLAYER.load(Ordering::Relaxed);
     if enabled && ped_matches && in_vehicle(ped) {
         if should_unblock_usable_gun(enabled, ped_matches, true, real) {
             // SAFETY: all helper RVAs & struct offsets verified against GTA VI 1.0.2.1 `0x14158F000`.
@@ -1559,6 +1607,7 @@ extern "C" fn update_ped_veh_weapon_flag_hook(ped: usize) {
     if !enabled || ped == 0 || ped != PLAYER.load(Ordering::Relaxed) {
         return;
     }
+    VEH_WFLAG_CALLS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `ped` is the live player ped; all helper RVAs & offsets verified in `0x141A6F630`.
     unsafe {
         let entity_id = rd::<u32>(ped + ENTITY_ID);
@@ -1634,6 +1683,7 @@ extern "C" fn aim_fire_block_hook(aim_ctrl: usize) -> u8 {
     if ped == 0 || ped != PLAYER.load(Ordering::Relaxed) || !in_vehicle(ped) {
         return real;
     }
+    AIM_FIRE_RAW_ONES.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `0x144EDCC30` (`GetEquippedWeaponAnimInfo`) and `0x1450E1330` (`HasFlag`) verified.
     let should_unblock = unsafe {
         let get_anim: extern "C" fn(usize, u8) -> usize =
@@ -1656,6 +1706,25 @@ extern "C" fn aim_fire_block_hook(aim_ctrl: usize) -> u8 {
     };
     if should_unblock {
         AIM_FIRE_UNBLOCKED.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    real
+}
+
+/// Detour on `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`): for the local player in a vehicle,
+/// returns `0` so `TaskPlayerDriveBy` (`0x1417A0360`), `TaskAimGunVehicleDriveBy` (`0x1446CDF04`),
+/// `0x140BA4355`, and `0x14473D273` treat 2H firearms identically to 1H pistols.
+extern "C" fn is_two_handed_hook(tagged_ped: usize) -> u8 {
+    // SAFETY: ORIGINAL_IS_TWO_HANDED is published before the entry is patched.
+    let original: extern "C" fn(usize) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_IS_TWO_HANDED.load(Ordering::Relaxed)) };
+    let real = original(tagged_ped);
+    if real == 0 {
+        return 0;
+    }
+    let ped = tagged_ped & !0xFusize;
+    if ENABLED.load(Ordering::Relaxed) && ped != 0 && ped == PLAYER.load(Ordering::Relaxed) && in_vehicle(ped) {
+        TWO_HANDED_OVERRIDDEN.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
     real

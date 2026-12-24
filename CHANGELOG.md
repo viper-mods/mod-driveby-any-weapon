@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.3-beta.8
+
+- **Fixed: `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`) flagging 2H firearms inside `TaskPlayerDriveBy` & `TaskAimGunVehicleDriveBy`:**
+  - Disassembly of all `cmp word ptr [WeaponAnimInfo + 0x118], 0` 2H-weapon checks revealed
+    `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`), which returns `1` whenever `([+0x1C] & ~1) == 2`.
+    It is called directly by `TaskPlayerDriveBy` (`0x1417A0360`), `TaskAimGunVehicleDriveBy`
+    (`0x1446CDF04`), `0x140BA4355` (returns `0` immediately when 2H), and `0x14473D273`.
+  - Added a player-only, in-vehicle-only detour on `0x140C455C0` (18-byte verified prologue,
+    zero RIP-relative bytes, tagged `CPed*` masked with `& !0xF`) that overrides `1 -> 0` so all
+    drive-by tasks treat 2H firearms identically to 1H pistols while seated/riding.
+  - Added raw invocation counters (`us=unblocked/calls`, `oh=forced/calls`, `af=unblocked/raw_ones`,
+    `th=two_handed_overridden`) to the one-shot fallback diagnostic line.
+
 ## v0.3.3-beta.7
 
 - **Fixed: `RequiresAimBeforeFire` (`0x14089EB10`) suppressing both `IsPlayerAimingInVehicle` (`0x14089E730`) and `IsPlayerFiringInVehicle` (`0x14089F280`) for 2H firearms on motorcycles (`vtype=7`):**
