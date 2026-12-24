@@ -1,5 +1,91 @@
 # Changelog
 
+## v0.3.2
+
+- **Promoted `v0.3.2-beta.1` through `v0.3.2-beta.5` to Stable:**
+  - Full drive-by support on motorcycles/bikes with any firearm (pistols, SMGs, shotguns, rifles,
+    snipers, machine guns), including paired `DriveBy_HasSeatClips` and `GetSeatDriveByEntry`
+    detours, cold-start `CVehicleMetadataMgr` bootstrapping, and seamless full-auto/buckshot
+    fallback firing on bike seats without native drive-by clipsets.
+  - Eliminated per-call `VirtualQueryEx` syscalls from `seat_driveby_hook` for an O(1) zero-syscall
+    hot path with no FPS impact, cached held-weapon firearm/group checks, and reduced idle XInput
+    polling while driving normally.
+
+## v0.3.2-beta.5
+
+- **Fixed: massive FPS drop introduced in `v0.3.2-beta.3`/`beta.4`.**
+  - Eliminated per-call `VirtualQueryEx` (`sys::query`) kernel syscalls from the hot
+    `GetSeatDriveByEntry` (`0x1451E0D00`) detour (`seat_driveby_hook`), which previously ran
+    two `VirtualQueryEx` calls on every single ped/vehicle query across all world peds and worker
+    threads (causing severe Windows VAD lock contention even on foot or in normal cars).
+  - Made `seat_driveby_hook` an O(1) zero-syscall fast path: non-standard layout hashes and
+    non-player peds exit immediately, and `real` entries returned by RAGE9 are validated via
+    zero-syscall canonical pointer checks.
+  - Guarded cold-start `CVehicleMetadataMgr` bootstrapping (`BOOTSTRAP_SCAN_DONE`) and
+    per-vehicle `DriveBy_HasSeatClips` forced-borrow retries (`BORROW_RETRY_TRIED`) so neither
+    can ever repeat on hot paths.
+  - Cached the held weapon's firearm/group lookup in `State` (O(1) per tick) and reduced idle
+    `XInputGetState` polling from 100Hz to 20Hz while driving normally.
+
+## v0.3.2-beta.4
+
+- **Fixed: missing aiming & shooting animations on bikes/motorcycles.**
+  - Fixed a critical hex constant typo in `seat_driveby_hook` (`LAYOUT_HASH_STANDARD_SEAT` was
+    `0x57A0_02C8` instead of the real RAGE9 hash `0x579F_FAC8` = `1470102216` used by
+    `GetSeatDriveByEntry`, `GetSeatDriveByLayoutHash`, and `TaskPlayerDriveBy`), which had
+    prevented `seat_driveby_hook` from ever matching or lending a verified drive-by layout on bikes
+    in `v0.3.2-beta.3`.
+  - Added cold-start `CVehicleMetadataMgr` bootstrapping (`0x1451E0DB0` signature-verified) with live
+    `DriveBy_HasSeatClips` verification so bikes get native aiming, shooting, recoil, and muzzle
+    flash animations immediately even if the player spawns onto a bike without ever entering a car
+    first.
+  - Tightened `CVehicleDriveByInfo` validation to also require a non-zero primary MoVE clipset hash
+    (`+0x10`) and clear both `TaskPlayerDriveBy` abort flags (`+0x18 & 0x0400_0008 != 0x08` and
+    `+0x1A & 0x40 == 0`).
+
+## v0.3.2-beta.3
+
+- **Native bike drive-by aiming & shooting animations + true full-auto/buckshot feel:**
+  - Added a detour on `GetSeatDriveByEntry` (`sub_1451E0D00`, inner helper behind
+    `GetSeatDriveByInfo` `0x1451E0CE0` and `GetSeatDriveByLayoutHash` `0x1450E18B0`) that caches a
+    verified, driver-enabled, clip-bearing `CVehicleDriveByInfo` entry from static
+    `vehiclelayouts.meta` memory and lends it to the seated/mounted player when a bike seat has no
+    drive-by info, disables driver drive-by, or fails `DriveBy_HasSeatClips`. This feeds the game's
+    own `TaskPlayerDriveBy` (191) and MoVE clipset resolver (`sub_143605AC0`) so bikes get real
+    aiming/shooting animations and native full-auto firing.
+  - Fixed a bug in fallback firing where weapon group names (`"Submachine Guns"`, `"Shotguns"`,
+    `"Assault Rifles"`, etc.) did not match VIper's actual catalog group strings (`"SMG"`,
+    `"Machine gun"`, `"Rifle"`, `"Shotgun"`, `"Pistol"`, `"Revolver"`, `"Sniper"`, `"Heavy"`),
+    which had caused SMGs, machine guns, rifles and shotguns to all fall through to the 200ms
+    single-bullet default (making every gun feel like a slow pistol).
+  - Tuned fallback firing for any bike/seat that still falls back: true full-auto cadence for SMGs
+    (75ms / ~800 RPM), machine guns (90ms), and rifles (105ms), 7-pellet conical buckshot spread
+    for shotguns (480ms, 1 shell consumed per blast), 100Hz tick loop (10ms), and snappy 40ms
+    override grace window (while keeping zero double-shots with native drive-by).
+
+## v0.3.2-beta.2
+
+- **Fixed: shooting ANY weapon (pistols, SMGs/uzis, sawed-off shotguns, rifles, snipers) from
+  motorcycles and bikes.** In `v0.3.2-beta.1`, overriding `DriveBy_HasSeatClips` allowed equipping
+  firearms on bikes, but on bike seats without native drive-by clipsets in the clip database
+  (`0xCDF20891`), `Ped_HasUsableDriveByGun` (`0x14158F000`) and `TaskAimGunVehicleDriveBy` still
+  refused to fire — even for pistols and uzis. Now, while keeping the game's own native drive-by
+  100% primary on every seat that supports it (cars, etc.), when a seat/bike rejects native
+  drive-by clips and native firing does not trigger, holding the drive-by fire button (RB/R1/LMB
+  for driver, or passenger attack for passengers; never RT/R2 gas) seamlessly fires the held
+  weapon's real bullets (`SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY`, ignoring your bike)
+  using real ammo and weapon-appropriate fire rate and damage, with zero double-shots.
+
+## v0.3.2-beta.1
+
+- **Fixed: shooting any weapon (including sawed-off shotguns, rifles and pistols) from motorcycles
+  and bikes.** Previously, lending the pistol's animation key in `WeaponAnim_LookupSet` was not
+  enough on bikes and seats where `DriveBy_HasSeatClips` still rejected firearms via the seat's
+  driver-disable flag, seat weapon-set allowlist, or bike clip table. Added a paired detour on
+  `DriveBy_HasSeatClips` (local player in a vehicle/mount only, firearms only) and expanded the
+  in-vehicle check to cover both seated (`0x20`) and mounted (`0x800`) vehicle flags matching
+  `sub_144E589B0`.
+
 ## v0.3.1
 
 - **Fixed: getting into a car empty-handed or after holding a tool (flashlight, binoculars, melee)

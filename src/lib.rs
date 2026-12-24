@@ -29,10 +29,17 @@ mod probe;
 
 use viper::controls::{self, Control};
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::query::Hits;
 use viper::weapons::{HANDS, UNARMED};
-use viper::{DeathState, Flow, Game, Mod, Movie, MovieArg, Ped, Result, Weapon, WeaponModel};
+use viper::{DeathState, Flow, Game, Mod, Movie, MovieArg, Ped, Result, Vec3, Vehicle, Weapon, WeaponModel};
+use viper_rt::command::{self as raw, Args, Handle};
+use viper_rt::link::game_addr;
+use viper_rt::math;
+use viper_rt::sys;
 use viper_rt::ui;
+use viper_rt::win32;
 
+#[cfg(not(test))]
 viper::register!(register);
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,6 +53,104 @@ const CTRL_VEH_ATTACK: Control = Control::named("INPUT_VEH_ATTACK");
 const CTRL_VEH_AIM: Control = Control::named("INPUT_VEH_AIM");
 const CTRL_VEH_PASSENGER_ATTACK: Control = Control::named("INPUT_VEH_PASSENGER_ATTACK");
 const CTRL_VEH_PASSENGER_AIM: Control = Control::named("INPUT_VEH_PASSENGER_AIM");
+const CTRL_VEH_GUN_TRIGGER: Control = Control::named("INPUT_VEH_GUN_TRIGGER");
+const VK_LBUTTON: i32 = 0x01;
+
+// Verified GTA VI 1.0.2.1 native hashes for fallback firing on seats/bikes with no native drive-by clips.
+const HASH_SHOOT_IGNORE_ENTITY: u64 = 0xF485_D074_1C58_8BD1;
+const HASH_SHOOT_BASIC: u64 = 0x389F_90D3_7989_AB34;
+
+/// Short release hold-over so momentary action dropouts don't turn a held trigger into single-shot.
+const FIRE_RELEASE_HOLD_MS: u64 = 90;
+/// Never fire a fallback bullet within this window after native drive-by fired (prevents double-shots).
+const NATIVE_SUPPRESS_MS: u64 = 350;
+/// Grace window on a seat/bike where `DriveBy_HasSeatClips` had to be overridden (`0 -> 1`).
+const OVERRIDE_GRACE_MS: u64 = 40;
+/// Longer grace window on seats where `DriveBy_HasSeatClips` passed yet native drive-by still won't fire.
+const FALLBACK_GRACE_MS: u64 = 450;
+/// Shotgun buckshot pellet count in fallback firing (1 ammo consumed per trigger pull).
+const SHOTGUN_PELLETS: u32 = 7;
+/// Conical spread tangent (~3.2 degrees) for shotgun buckshot pellets in fallback firing.
+const SHOTGUN_SPREAD_TAN: f32 = 0.055;
+
+struct ShootNatives {
+    resolved: bool,
+    shoot_ignore: Option<usize>,
+    shoot_basic: Option<usize>,
+}
+
+impl ShootNatives {
+    const fn new() -> Self {
+        Self {
+            resolved: false,
+            shoot_ignore: None,
+            shoot_basic: None,
+        }
+    }
+
+    fn ensure(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        // SAFETY: runs inside VIper's game hook on a verified patched image.
+        let idx = unsafe { raw::index_running_game() };
+        let find = |h: u64| {
+            idx.binary_search_by_key(&h, |e| e.0)
+                .ok()
+                .map(|i| game_addr(idx[i].1))
+        };
+        self.shoot_ignore = find(HASH_SHOOT_IGNORE_ENTITY);
+        self.shoot_basic = find(HASH_SHOOT_BASIC);
+    }
+
+    fn shoot_bullet(
+        &mut self,
+        from: Vec3,
+        to: Vec3,
+        damage: i32,
+        weapon_hash: u32,
+        owner: Handle,
+        ignore_veh: Handle,
+    ) -> bool {
+        self.ensure();
+        if let Some(handler) = self.shoot_ignore {
+            let mut a = Args::new();
+            // MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY (16 slots, 0 ret)
+            a.vec3(from)
+                .vec3(to)
+                .i32(damage)
+                .bool(true)
+                .u32(weapon_hash)
+                .handle(owner)
+                .bool(true)
+                .f32(-1.0)
+                .bool(false)
+                .handle(ignore_veh)
+                .handle(Handle::NONE);
+            // SAFETY: handler resolved by hash; 16-slot layout matches GTA VI 1.0.2.1 natives.
+            unsafe { raw::invoke(handler, &a, 0) };
+            return true;
+        }
+        if let Some(handler) = self.shoot_basic {
+            let mut a = Args::new();
+            // MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS (12 slots, 0 ret)
+            a.vec3(from)
+                .vec3(to)
+                .i32(damage)
+                .bool(true)
+                .u32(weapon_hash)
+                .handle(owner)
+                .bool(true)
+                .f32(-1.0)
+                .bool(false);
+            // SAFETY: handler resolved by hash; 12-slot layout matches GTA VI 1.0.2.1 natives.
+            unsafe { raw::invoke(handler, &a, 0) };
+            return true;
+        }
+        false
+    }
+}
 
 /// How long after getting in (or pressing the drive-by button) the mod keeps asking the game to
 /// draw the drive-by weapon: the draw is refused while the enter animation plays.
@@ -115,12 +220,30 @@ struct State {
     /// What the player held on foot at the last tick before getting in (`None` = empty hands).
     held_on_foot: Option<Weapon>,
     last_native_fired_ms: u32,
+    last_native_seen_at_ms: u64,
     was_in_vehicle: bool,
+    last_veh_addr: usize,
+    entered_veh_ms: u64,
     /// Until when (ms) the drive-by weapon is drawn when the hand is empty, and the last try.
     draw_until_ms: u64,
     last_draw_try_ms: u64,
+    /// Fallback firing state for bikes/seats where the game has no native drive-by clipset.
+    fire_latched: bool,
+    fire_last_down_ms: u64,
+    fire_hold_start_ms: u64,
+    last_pad_poll_ms: u64,
+    last_fallback_shot_ms: u64,
+    fallback_shot_seq: u32,
+    logged_fallback_shot: bool,
+    shoot_natives: ShootNatives,
+    /// O(1) cache for the currently held weapon's `(weapon, is_firearm, catalog_idx)`.
+    cached_weapon_info: Option<(Weapon, bool, Option<usize>)>,
     /// Borrowed-animation count already logged.
     logged_borrowed: u32,
+    /// Seat-clip override count already logged (e.g. motorcycles/bikes).
+    logged_seat_overrides: u32,
+    /// Borrowed seat drive-by info count already logged (enables native bike animations).
+    logged_driveby_borrowed: u32,
     menu_open: bool,
     catalog: Vec<WeaponModel>,
     open_groups: Vec<String>,
@@ -144,10 +267,24 @@ impl State {
             last_held_weapon: None,
             held_on_foot: None,
             last_native_fired_ms: 0,
+            last_native_seen_at_ms: 0,
             was_in_vehicle: false,
+            last_veh_addr: 0,
+            entered_veh_ms: 0,
             draw_until_ms: 0,
             last_draw_try_ms: 0,
+            fire_latched: false,
+            fire_last_down_ms: 0,
+            fire_hold_start_ms: 0,
+            last_pad_poll_ms: 0,
+            last_fallback_shot_ms: 0,
+            fallback_shot_seq: 0,
+            logged_fallback_shot: false,
+            shoot_natives: ShootNatives::new(),
+            cached_weapon_info: None,
             logged_borrowed: 0,
+            logged_seat_overrides: 0,
+            logged_driveby_borrowed: 0,
             menu_open: false,
             catalog: Vec::new(),
             open_groups: Vec::new(),
@@ -389,15 +526,134 @@ impl State {
                     || controls::pressed(g, CTRL_VEH_PASSENGER_AIM)))
     }
 
+    /// Cached O(1) firearm + catalog-index lookup for the weapon currently in the player's hand.
+    fn cached_weapon_meta(&mut self, g: &Game<'_>, me: &Ped<'_>, w: Weapon) -> (bool, Option<usize>) {
+        if let Some((cw, is_fa, idx)) = self.cached_weapon_info {
+            if cw == w {
+                return (is_fa, idx);
+            }
+        }
+        self.ensure_catalog(g);
+        let idx = self.catalog.iter().position(|m| m.weapon == w);
+        let thrown = idx
+            .and_then(|i| self.catalog.get(i))
+            .is_some_and(|m| m.group == "Thrown");
+        let is_fa = !thrown && me.ammo_type(w).ok().flatten().is_some();
+        self.cached_weapon_info = Some((w, is_fa, idx));
+        (is_fa, idx)
+    }
+
+    /// Whether the drive-by fire trigger (never RT/R2 gas pedal) is currently pressed.
+    fn fire_button_down(
+        &mut self,
+        g: &Game<'_>,
+        driver: bool,
+        now: u64,
+        seat_override_active: bool,
+    ) -> bool {
+        let attack = controls::pressed(g, CTRL_VEH_ATTACK)
+            || controls::pressed(g, CTRL_VEH_GUN_TRIGGER)
+            || (!driver && controls::pressed(g, CTRL_VEH_PASSENGER_ATTACK));
+        if attack {
+            return true;
+        }
+        if win32::focused_window().is_some() && win32::async_key_down(VK_LBUTTON) {
+            return true;
+        }
+        // Avoid polling XInput (`XInputGetState` x4) 100x/sec when driving normally in a car;
+        // poll at full rate only on seats with an active override or while a trigger pull is latched,
+        // and at a light 20Hz cadence otherwise.
+        if seat_override_active
+            || self.fire_latched
+            || now.saturating_sub(self.last_pad_poll_ms) >= 50
+        {
+            self.last_pad_poll_ms = now;
+            let pad = viper::pad::read_game_pad(now);
+            if pad.is_button_down(viper::PadButton::Rb) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_fire_held(
+        &mut self,
+        g: &Game<'_>,
+        driver: bool,
+        now: u64,
+        seat_override_active: bool,
+    ) -> bool {
+        if self.menu_open {
+            self.fire_latched = false;
+            self.fire_hold_start_ms = 0;
+            return false;
+        }
+        let down = self.fire_button_down(g, driver, now, seat_override_active);
+        if down {
+            self.fire_last_down_ms = now;
+        }
+        let held = fire_hold(down, self.fire_latched, self.fire_last_down_ms, now);
+        if held && !self.fire_latched {
+            self.fire_hold_start_ms = now;
+        } else if !held {
+            self.fire_hold_start_ms = 0;
+        }
+        self.fire_latched = held;
+        held
+    }
+
+    fn compute_fallback_muzzle_and_target(
+        &self,
+        g: &Game<'_>,
+        me: &Ped<'_>,
+        veh: &Vehicle<'_>,
+    ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+        let cam = g.gameplay_camera();
+        let [cam_right, cam_fwd, cam_up] = math::basis_of(cam.rotation);
+        let ray_from = cam.position + cam_fwd * 1.5;
+        let ray_to = cam.position + cam_fwd * 250.0;
+        let veh_ent = veh.entity();
+        let target = g
+            .raycast(ray_from, ray_to, Hits::EVERYTHING, Some(&veh_ent))
+            .ok()
+            .flatten()
+            .filter(|hit| hit.position.distance(cam.position) > 3.0)
+            .map(|hit| hit.position)
+            .unwrap_or(ray_to);
+
+        let ped_pos = me.position().ok()?;
+        let [_right, _fwd, up] = me.basis().ok().unwrap_or([
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]);
+        // Chest/shoulder height, stepped slightly along the aim ray to clear rider & handlebars.
+        let muzzle = ped_pos + up * 0.65 + cam_fwd * 0.85;
+        Some((muzzle, target, cam_right, cam_up))
+    }
+
+    fn reset_vehicle_session(&mut self) {
+        self.was_in_vehicle = false;
+        self.last_veh_addr = 0;
+        self.entered_veh_ms = 0;
+        self.draw_until_ms = 0;
+        self.fire_latched = false;
+        self.fire_hold_start_ms = 0;
+        self.last_fallback_shot_ms = 0;
+        self.last_native_seen_at_ms = 0;
+        hook::reset_seat_override();
+    }
+
     fn tick(&mut self, g: &Game<'_>) {
         let Ok(me) = g.player() else {
             hook::set_player(0, false);
-            self.was_in_vehicle = false;
+            self.reset_vehicle_session();
             self.sync_reticle(g, false);
             return;
         };
         let held = me.weapon_in_hand().ok().flatten().filter(|&w| Self::is_real_weapon(w));
-        let held_is_firearm = held.map(|w| self.is_firearm(g, &me, w));
+        let held_meta = held.map(|w| self.cached_weapon_meta(g, &me, w));
+        let held_is_firearm = held_meta.map(|(is_fa, _)| is_fa);
         // Only remember firearms so non-firearms (flashlight, binoculars, bat, grenade) never
         // overwrite the player's drive-by gun.
         if let (Some(w), Some(true)) = (held, held_is_firearm) {
@@ -422,16 +678,23 @@ impl State {
                 };
             }
             if self.was_in_vehicle {
-                self.was_in_vehicle = false;
-                self.draw_until_ms = 0;
+                self.reset_vehicle_session();
             }
             self.sync_reticle(g, false);
             return;
         };
 
-        let now = viper_rt::sys::now_ms();
-        if !self.was_in_vehicle {
+        let now = sys::now_ms();
+        let veh_addr = veh.entity().address();
+        if !self.was_in_vehicle || self.last_veh_addr != veh_addr {
+            hook::reset_seat_override();
             self.was_in_vehicle = true;
+            self.last_veh_addr = veh_addr;
+            self.entered_veh_ms = now;
+            self.fire_latched = false;
+            self.fire_hold_start_ms = 0;
+            self.last_fallback_shot_ms = 0;
+            self.last_native_seen_at_ms = 0;
             // Getting in with a gun out (the game puts away any gun without drive-by animations
             // for the seat) or with a drive-by weapon picked in the menu: draw it. Otherwise empty
             // hands stay empty until the drive-by button is pressed.
@@ -440,12 +703,13 @@ impl State {
             }
         }
 
+        let driver = veh
+            .driver()
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.entity().address() == me.entity().address());
+
         if !self.menu_open && held.is_none() {
-            let driver = veh
-                .driver()
-                .ok()
-                .flatten()
-                .is_some_and(|d| d.entity().address() == me.entity().address());
             if Self::driveby_button_down(g, driver) {
                 self.draw_until_ms = now + DRAW_WINDOW_MS;
             }
@@ -469,12 +733,124 @@ impl State {
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
+        let overrides = hook::seat_overrides();
+        if overrides > 0 && self.logged_seat_overrides == 0 {
+            self.logged_seat_overrides = overrides;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: seat/bike drive-by gate overridden for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let db_borrowed = hook::driveby_info_borrowed();
+        if db_borrowed > 0 && self.logged_driveby_borrowed == 0 {
+            self.logged_driveby_borrowed = db_borrowed;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: borrowed verified drive-by seat layout for {} (enabling native bike aiming/shooting animations)",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
 
-        // Pulse the reticle on the game's own shots.
+        // Track & pulse the reticle on the game's own native shots FIRST so fallback never double-fires.
         let fired = me.last_fired_ms().unwrap_or(0);
         if fired != 0 && fired != self.last_native_fired_ms {
             self.last_native_fired_ms = fired;
+            self.last_native_seen_at_ms = now;
             self.pulse_reticle(g);
+        }
+
+        // Seamless fallback firing for motorcycles/bikes and any seat whose clip table has no
+        // drive-by clips (where `DriveBy_HasSeatClips` had to be overridden so the gun stays in
+        // hand, yet `Ped_HasUsableDriveByGun` / `TaskAimGunVehicleDriveBy` still cannot fire).
+        if let (Some(w), Some((true, catalog_idx))) = (held, held_meta) {
+            let seat_override_active =
+                hook::is_seat_override_active(hook::last_seat_override_ms(), self.entered_veh_ms);
+            let fire_held = self.is_fire_held(g, driver, now, seat_override_active);
+            let hold_elapsed = if self.fire_hold_start_ms != 0 {
+                now.saturating_sub(self.fire_hold_start_ms)
+            } else {
+                0
+            };
+            let group = catalog_idx
+                .and_then(|i| self.catalog.get(i))
+                .map(Self::group_of)
+                .unwrap_or("Other");
+            let cooldown = fallback_cooldown_ms(group);
+            let damage = fallback_damage(group);
+            let pellets = fallback_pellet_count(group);
+
+            if should_fire_fallback(
+                fire_held,
+                hold_elapsed,
+                now,
+                self.last_native_seen_at_ms,
+                self.last_fallback_shot_ms,
+                cooldown,
+                seat_override_active,
+            ) {
+                let has_ammo = match me.ammo(w) {
+                    Ok(ammo) if ammo == 0 => false,
+                    Ok(ammo) => {
+                        let _ = me.set_ammo(w, ammo.saturating_sub(1));
+                        true
+                    }
+                    Err(_) => true,
+                };
+                if has_ammo {
+                    if let Ok(owner) = me.entity().handle() {
+                        let ignore_veh = veh.entity().handle().unwrap_or(owner);
+                        if let Some((muzzle, target, cam_right, cam_up)) =
+                            self.compute_fallback_muzzle_and_target(g, &me, &veh)
+                        {
+                            let dist = muzzle.distance(target).clamp(5.0, 80.0);
+                            let seq = self.fallback_shot_seq;
+                            let mut fired_any = false;
+                            for p in 0..pellets {
+                                let pellet_target = if pellets > 1 {
+                                    let (dx, dy) = shotgun_pellet_offset(p, seq);
+                                    target + cam_right * (dx * dist) + cam_up * (dy * dist)
+                                } else {
+                                    target
+                                };
+                                if self.shoot_natives.shoot_bullet(
+                                    muzzle,
+                                    pellet_target,
+                                    damage,
+                                    w.hash(),
+                                    owner,
+                                    ignore_veh,
+                                ) {
+                                    fired_any = true;
+                                }
+                            }
+                            if fired_any {
+                                self.fallback_shot_seq = seq.wrapping_add(1);
+                                self.last_fallback_shot_ms = now;
+                                self.pulse_reticle(g);
+                                if !self.logged_fallback_shot {
+                                    self.logged_fallback_shot = true;
+                                    let grp = self
+                                        .find_model(w)
+                                        .map(Self::group_of)
+                                        .unwrap_or("Other");
+                                    viper::log!(
+                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms)",
+                                        self.label_for(w),
+                                        grp,
+                                        pellets,
+                                        seat_override_active,
+                                        cooldown
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.fire_latched = false;
+            self.fire_hold_start_ms = 0;
         }
         self.sync_reticle(g, self.show_reticle);
     }
@@ -897,7 +1273,7 @@ fn register(m: &mut Mod) {
             });
         }
         let s_tick = Rc::clone(&s_start);
-        g.every(20, move |g| {
+        g.every(10, move |g| {
             s_tick.borrow_mut().tick(g);
             Ok(Flow::Continue)
         });
@@ -976,6 +1352,109 @@ pub fn pick_driveby_weapon(
     selected_owned.or(held_on_foot).or(last_held_firearm)
 }
 
+/// Pure release hold-over for the fire trigger so momentary action dropouts don't break auto-fire.
+pub const fn fire_hold(down: bool, was_held: bool, last_down_ms: u64, now_ms: u64) -> bool {
+    down || (was_held && now_ms.saturating_sub(last_down_ms) <= FIRE_RELEASE_HOLD_MS)
+}
+
+/// Pure weapon-group cadence (ms) for bike/seat fallback firing.
+/// Matches VIper's exact `WEAPON_GROUPS` strings (`"SMG"`, `"Machine gun"`, `"Rifle"`, `"Shotgun"`,
+/// `"Pistol"`, `"Revolver"`, `"Stun gun"`, `"Sniper"`, `"Heavy"`) as well as plural aliases.
+pub fn fallback_cooldown_ms(group: &str) -> u64 {
+    match group {
+        "SMG" | "SMGs" | "Submachine Guns" => 75,
+        "Machine gun" | "Machine Guns" => 90,
+        "Rifle" | "Rifles" | "Assault Rifles" => 105,
+        "Pistol" | "Pistols" | "Revolver" | "Handguns" | "Stun gun" => 220,
+        "Shotgun" | "Shotguns" => 480,
+        "Sniper" | "Snipers" | "Sniper Rifles" => 850,
+        "Heavy" | "Heavy Weapons" => 1000,
+        _ => 180,
+    }
+}
+
+/// Pure weapon-group per-pellet/bullet damage for bike/seat fallback firing.
+/// Shotguns fire `SHOTGUN_PELLETS` (7) buckshot pellets per shot (7 * 22 = 154 close-range punch).
+pub fn fallback_damage(group: &str) -> i32 {
+    match group {
+        "SMG" | "SMGs" | "Submachine Guns" => 26,
+        "Machine gun" | "Machine Guns" => 34,
+        "Rifle" | "Rifles" | "Assault Rifles" => 42,
+        "Pistol" | "Pistols" | "Handguns" | "Stun gun" => 35,
+        "Revolver" => 65,
+        "Shotgun" | "Shotguns" => 22,
+        "Sniper" | "Snipers" | "Sniper Rifles" => 120,
+        "Heavy" | "Heavy Weapons" => 150,
+        _ => 40,
+    }
+}
+
+/// Pure pellet count per trigger pull for bike/seat fallback firing.
+pub fn fallback_pellet_count(group: &str) -> u32 {
+    match group {
+        "Shotgun" | "Shotguns" => SHOTGUN_PELLETS,
+        _ => 1,
+    }
+}
+
+/// Pure deterministic conical spread `(dx, dy)` in tangent units for shotgun buckshot pellets.
+/// Pellet 0 hits dead-center; pellets 1..6 form a jittered hex ring within `SHOTGUN_SPREAD_TAN`.
+pub fn shotgun_pellet_offset(pellet_idx: u32, shot_seq: u32) -> (f32, f32) {
+    if pellet_idx == 0 {
+        return (0.0, 0.0);
+    }
+    const RING: [(f32, f32); 6] = [
+        (1.0, 0.0),
+        (0.5, 0.866_025_4),
+        (-0.5, 0.866_025_4),
+        (-1.0, 0.0),
+        (-0.5, -0.866_025_4),
+        (0.5, -0.866_025_4),
+    ];
+    let slot = ((pellet_idx - 1) as usize + (shot_seq as usize % 6)) % 6;
+    let (ux, uy) = RING[slot];
+    // Vary radial distance between 0.55x and 1.0x of the cone radius per pellet/shot.
+    let mix = shot_seq
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(pellet_idx.wrapping_mul(374_761_393));
+    let frac = ((mix >> 24) as f32) / 255.0;
+    let radius = SHOTGUN_SPREAD_TAN * (0.55 + 0.45 * frac);
+    (ux * radius, uy * radius)
+}
+
+/// Pure decision for whether bike/seat fallback firing should emit a bullet this tick:
+/// - Never fires if the trigger is not held.
+/// - Never fires if native drive-by fired within `NATIVE_SUPPRESS_MS` (prevents double-shots).
+/// - Respects per-weapon `cooldown_ms` between fallback shots.
+/// - On a seat/bike where `DriveBy_HasSeatClips` was overridden (`seat_override_active == true`),
+///   waits only `OVERRIDE_GRACE_MS` (100ms) for native fire before taking over; otherwise waits
+///   `FALLBACK_GRACE_MS` (450ms) so normal cars always let native drive-by fire first.
+pub const fn should_fire_fallback(
+    fire_held: bool,
+    hold_elapsed_ms: u64,
+    now_ms: u64,
+    last_native_seen_at_ms: u64,
+    last_fallback_shot_ms: u64,
+    cooldown_ms: u64,
+    seat_override_active: bool,
+) -> bool {
+    if !fire_held {
+        return false;
+    }
+    if last_native_seen_at_ms != 0 && now_ms.saturating_sub(last_native_seen_at_ms) < NATIVE_SUPPRESS_MS {
+        return false;
+    }
+    if last_fallback_shot_ms != 0 && now_ms.saturating_sub(last_fallback_shot_ms) < cooldown_ms {
+        return false;
+    }
+    let grace = if seat_override_active {
+        OVERRIDE_GRACE_MS
+    } else {
+        FALLBACK_GRACE_MS
+    };
+    hold_elapsed_ms >= grace
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,5 +1501,286 @@ mod tests {
         assert!(!State::is_real_weapon(HANDS));
         assert!(!State::is_real_weapon(Weapon::from_hash(0)));
         assert!(State::is_real_weapon(Weapon::from_hash(0xa13b_cf8e)));
+    }
+
+    #[test]
+    fn in_vehicle_flags_accepts_seated_and_mounted_bike_flags() {
+        assert!(hook::is_in_vehicle_flags(0x20));
+        assert!(hook::is_in_vehicle_flags(0x800));
+        assert!(hook::is_in_vehicle_flags(0x820));
+        assert!(!hook::is_in_vehicle_flags(0));
+        assert!(!hook::is_in_vehicle_flags(0x10));
+    }
+
+    #[test]
+    fn borrow_pistol_key_only_when_native_seat_clips_missing() {
+        let sawnoff_key = 0x1234_5678;
+        let pistol_key = 0xDF1F_5308;
+
+        // Rifle / sawed-off shotgun without seat clips borrows pistol key.
+        assert!(hook::should_borrow_pistol_key(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            Some(false)
+        ));
+        // Already pistol key: no borrow needed.
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            true,
+            pistol_key,
+            false,
+            true,
+            Some(false)
+        ));
+        // Native clips exist: keep native clips.
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            Some(true)
+        ));
+        // Inside re-entrant check, on foot, NPC, or disabled: never borrow.
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            true,
+            sawnoff_key,
+            true,
+            true,
+            Some(false)
+        ));
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            false,
+            Some(false)
+        ));
+        assert!(!hook::should_borrow_pistol_key(
+            true,
+            false,
+            sawnoff_key,
+            false,
+            true,
+            Some(false)
+        ));
+        assert!(!hook::should_borrow_pistol_key(
+            false,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            Some(false)
+        ));
+    }
+
+    #[test]
+    fn seat_clips_override_enables_bike_driveby_for_firearms_only_for_player() {
+        let sawnoff_key = 0x1234_5678;
+        let pistol_key = 0xDF1F_5308;
+
+        // Bike/seat rejected even after pistol borrow (real_result == 0): override to allow drive-by.
+        assert!(hook::should_override_seat_clips(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            0
+        ));
+        assert!(hook::should_override_seat_clips(
+            true,
+            true,
+            pistol_key,
+            false,
+            true,
+            0
+        ));
+        // Already allowed natively (real_result != 0): no override.
+        assert!(!hook::should_override_seat_clips(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            1
+        ));
+        // Zero anim key, re-entrant check, on foot, NPC, or disabled: never override.
+        assert!(!hook::should_override_seat_clips(
+            true, true, 0, false, true, 0
+        ));
+        assert!(!hook::should_override_seat_clips(
+            true,
+            true,
+            sawnoff_key,
+            true,
+            true,
+            0
+        ));
+        assert!(!hook::should_override_seat_clips(
+            true,
+            true,
+            sawnoff_key,
+            false,
+            false,
+            0
+        ));
+        assert!(!hook::should_override_seat_clips(
+            true,
+            false,
+            sawnoff_key,
+            false,
+            true,
+            0
+        ));
+        assert!(!hook::should_override_seat_clips(
+            false,
+            true,
+            sawnoff_key,
+            false,
+            true,
+            0
+        ));
+    }
+
+    #[test]
+    fn seat_override_active_tracks_current_vehicle_session_only() {
+        assert!(!hook::is_seat_override_active(0, 1000));
+        assert!(!hook::is_seat_override_active(999, 1000));
+        assert!(hook::is_seat_override_active(1000, 1000));
+        assert!(hook::is_seat_override_active(1500, 1000));
+    }
+
+    #[test]
+    fn fallback_firing_never_double_fires_with_native_and_engages_on_bikes() {
+        // Not held: never fires.
+        assert!(!should_fire_fallback(false, 500, 2000, 0, 0, 240, true));
+        // Native drive-by fired 100ms ago: suppressed (no double-shots on cars or native bikes).
+        assert!(!should_fire_fallback(true, 500, 2000, 1900, 0, 240, true));
+        assert!(!should_fire_fallback(true, 500, 2000, 1900, 0, 240, false));
+        // Bike with seat override active: waits 40ms grace, then fires immediately.
+        assert!(!should_fire_fallback(true, 30, 2000, 0, 0, 220, true));
+        assert!(should_fire_fallback(true, 40, 2000, 0, 0, 220, true));
+        // Respects weapon cooldown between consecutive fallback shots.
+        assert!(!should_fire_fallback(true, 200, 2200, 0, 2000, 220, true));
+        assert!(should_fire_fallback(true, 220, 2220, 0, 2000, 220, true));
+        // Car without seat override: waits full 450ms grace so native drive-by always wins first.
+        assert!(!should_fire_fallback(true, 300, 2000, 0, 0, 105, false));
+        assert!(should_fire_fallback(true, 450, 2000, 0, 0, 105, false));
+    }
+
+    #[test]
+    fn fire_hold_and_weapon_group_tables_behave_expectedly() {
+        assert!(fire_hold(true, false, 1000, 1000));
+        assert!(fire_hold(false, true, 1000, 1090));
+        assert!(!fire_hold(false, true, 1000, 1091));
+        assert!(!fire_hold(false, false, 1000, 1000));
+
+        // Exact VIper WEAPON_GROUPS strings must match (not fall through to default!).
+        assert_eq!(fallback_cooldown_ms("SMG"), 75);
+        assert_eq!(fallback_cooldown_ms("Machine gun"), 90);
+        assert_eq!(fallback_cooldown_ms("Rifle"), 105);
+        assert_eq!(fallback_cooldown_ms("Pistol"), 220);
+        assert_eq!(fallback_cooldown_ms("Revolver"), 220);
+        assert_eq!(fallback_cooldown_ms("Stun gun"), 220);
+        assert_eq!(fallback_cooldown_ms("Shotgun"), 480);
+        assert_eq!(fallback_cooldown_ms("Sniper"), 850);
+        assert_eq!(fallback_cooldown_ms("Heavy"), 1000);
+
+        assert_eq!(fallback_damage("SMG"), 26);
+        assert_eq!(fallback_damage("Machine gun"), 34);
+        assert_eq!(fallback_damage("Rifle"), 42);
+        assert_eq!(fallback_damage("Pistol"), 35);
+        assert_eq!(fallback_damage("Revolver"), 65);
+        assert_eq!(fallback_damage("Shotgun"), 22);
+
+        assert_eq!(fallback_pellet_count("Shotgun"), SHOTGUN_PELLETS);
+        assert_eq!(fallback_pellet_count("Shotguns"), SHOTGUN_PELLETS);
+        assert_eq!(fallback_pellet_count("SMG"), 1);
+        assert_eq!(fallback_pellet_count("Pistol"), 1);
+    }
+
+    #[test]
+    fn shotgun_buckshot_spread_has_center_pellet_and_bounded_cone() {
+        assert_eq!(shotgun_pellet_offset(0, 0), (0.0, 0.0));
+        assert_eq!(shotgun_pellet_offset(0, 42), (0.0, 0.0));
+        for p in 1..SHOTGUN_PELLETS {
+            let (dx, dy) = shotgun_pellet_offset(p, 7);
+            let r2 = dx * dx + dy * dy;
+            assert!(r2 > 0.0, "outer pellet {p} must spread off-center");
+            assert!(
+                r2 <= (SHOTGUN_SPREAD_TAN * SHOTGUN_SPREAD_TAN) + 1e-6,
+                "outer pellet {p} exceeded spread cone"
+            );
+        }
+    }
+
+    #[test]
+    fn driveby_seat_entry_validation_and_borrowing_rules() {
+        // Exact RAGE9 standard seat layout hash (`1470102216` == `0x579F_FAC8`, NOT `0x57A0_02C8`).
+        assert_eq!(hook::LAYOUT_HASH_STANDARD_SEAT, 1_470_102_216);
+        assert_eq!(hook::LAYOUT_HASH_STANDARD_SEAT, 0x579F_FAC8);
+
+        // Valid driver-enabled drive-by info: non-null, driver-disable bit 0x40 at +0x19 clear,
+        // TaskPlayerDriveBy abort flags (+0x18 & 0x0400_0008 != 0x08, +0x1A & 0x40 == 0) clear,
+        // non-zero layout ID, non-zero primary MoVE clipset hash.
+        assert!(hook::is_valid_driver_driveby_info(0x1000, 0x0000_0000, 0xABCD, 0x1234));
+        assert!(hook::is_valid_driver_driveby_info(0x1000, 0x0400_0008, 0xABCD, 0x1234));
+        assert!(hook::is_valid_driver_driveby_info(0x1000, 0x0000_BF00, 0xABCD, 0x1234));
+        // Invalid: null info, zero layout ID, zero clipset hash, driver-disable (+0x19 & 0x40),
+        // or either TaskPlayerDriveBy abort flag (+0x18 & 0x0400_0008 == 0x08, +0x1A & 0x40).
+        assert!(!hook::is_valid_driver_driveby_info(0, 0x0000_0000, 0xABCD, 0x1234));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0000_0000, 0, 0x1234));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0000_0000, 0xABCD, 0));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0000_4000, 0xABCD, 0x1234));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0000_0008, 0xABCD, 0x1234));
+        assert!(!hook::is_valid_driver_driveby_info(0x1000, 0x0040_0000, 0xABCD, 0x1234));
+
+        let std_hash = hook::LAYOUT_HASH_STANDARD_SEAT;
+        let cached = 0x2000;
+        // Bike with missing/driver-disabled entry borrows cached verified entry.
+        assert!(hook::should_borrow_driveby_entry(
+            true, true, std_hash, true, cached, false, false
+        ));
+        // Bike with non-null entry whose clip table failed (force_borrow=true) also borrows cached entry.
+        assert!(hook::should_borrow_driveby_entry(
+            true, true, std_hash, true, cached, true, true
+        ));
+        // Normal car with valid entry and no force_borrow keeps its own entry untouched.
+        assert!(!hook::should_borrow_driveby_entry(
+            true, true, std_hash, true, cached, false, true
+        ));
+        // Wrong layout hash (including the old beta.3 typo 0x57A0_02C8) must never match.
+        assert!(!hook::should_borrow_driveby_entry(
+            true, true, 0x57A0_02C8, true, cached, true, false
+        ));
+        // No cached entry yet, NPC, disabled, wrong layout hash, or on foot: never borrow.
+        assert!(!hook::should_borrow_driveby_entry(
+            true, true, std_hash, true, 0, true, false
+        ));
+        assert!(!hook::should_borrow_driveby_entry(
+            true, false, std_hash, true, cached, true, false
+        ));
+        assert!(!hook::should_borrow_driveby_entry(
+            false, true, std_hash, true, cached, true, false
+        ));
+        assert!(!hook::should_borrow_driveby_entry(
+            true, true, 0x1234, true, cached, true, false
+        ));
+        assert!(!hook::should_borrow_driveby_entry(
+            true, true, std_hash, false, cached, true, false
+        ));
+
+        // Canonical user-mode pointer filter (used on the zero-syscall hot path).
+        assert!(!hook::is_canonical_user_ptr(0));
+        assert!(!hook::is_canonical_user_ptr(0x1000));
+        assert!(!hook::is_canonical_user_ptr(0x1_0001));
+        assert!(!hook::is_canonical_user_ptr(0xFFFF_8000_0000_0000));
+        assert!(hook::is_canonical_user_ptr(0x0000_7FF6_1234_5678));
     }
 }

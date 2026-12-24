@@ -1,29 +1,48 @@
-//! Lets the game's own drive-by use any weapon.
+//! Lets the game's own drive-by use any weapon in cars, motorcycles, bikes and other vehicles.
 //!
-//! How the game decides (game 1.0.2.1, measured on the Mac headless game 2026-12-12):
-//! - In a car, `TaskPlayerInVehicle` (task 156) only starts its drive-by (task 191 with the gun
-//!   task 18 under it) while `Ped_HasUsableDriveByGun` holds, and the in-vehicle weapon picker
-//!   (`InVehicle_PickWeaponState`) puts away, or refuses to draw, any weapon the seat has no
-//!   drive-by animations for. Both ask `DriveBy_HasSeatClips(ped, weaponAnimInfo)` (game
-//!   0x141466E70).
-//! - That check first turns the weapon's animation key (`weaponAnimInfo + 0x20`) into an
-//!   animation set with `WeaponAnim_LookupSet(out, ped, weaponAnimInfo, 0)` (game 0x1409C9560),
-//!   then asks the game's clip database for that set in the current seat. A pistol (key
-//!   0xDF1F5308) has seat clips: the check is 1. The assault rifle (key 0x99099ECD) has none: 0,
-//!   so a seated player's rifle is put away and RB only plays the empty-handed gesture (task 76,
-//!   the middle finger).
+//! How the game decides (game 1.0.2.1, measured on the Mac headless game 2026-12-12 and verified
+//! against the 1.0.2.1 binary):
+//! - In a vehicle, `TaskPlayerInVehicle` (task 156) only starts its drive-by (task 191 with the gun
+//!   task 18 under it) while `Ped_HasUsableDriveByGun` and `TaskPlayerInVehicle_CanDriveBy` hold,
+//!   and the in-vehicle weapon picker (`InVehicle_PickWeaponState`) puts away, or refuses to draw,
+//!   any weapon the seat has no drive-by animations for. All of them ask
+//!   `DriveBy_HasSeatClips(ped, weaponAnimInfo)` (game `0x141466E70`, directly or via
+//!   `DriveByInfo_IsSeatAllowed` / `sub_142E61AA0` / `sub_141466850`).
+//! - `DriveBy_HasSeatClips` first turns the weapon's animation key (`weaponAnimInfo + 0x20`) into
+//!   an animation set with `WeaponAnim_LookupSet(out, ped, weaponAnimInfo, 0)` (game `0x1409C9560`),
+//!   then checks:
+//!   1. The seat's driver-disable flag (`*(u8*)(seatAnimInfo + 0x19) & 0x40`),
+//!   2. The vehicle/seat weapon-anim-set allowlist (`sub_14385A970` -> `sub_140BD29F0`), and
+//!   3. The clip database (`0xCDF20891`) for that set in the current seat.
+//! - On cars, a pistol (key `0xDF1F5308`) passes all three checks while rifles/shotguns do not.
+//! - On bikes/motorcycles, `DriveBy_HasSeatClips` can still return `0` even after lending the
+//!   pistol key (due to the bike seat's driver-disable flag, seat allowlist, or missing bike seat
+//!   clip), blocking shooting any firearm (including sawed-off shotguns) from the bike.
 //! - The weapon anim info is shared by every ped holding that weapon (an NPC's rifle has the same
 //!   pointer), so it must not be changed. `WeaponAnim_LookupSet` reads only `+0x20` of it.
 //!
-//! The fix: a detour on `WeaponAnim_LookupSet`. For the player only, only while seated in a
-//! vehicle, and only when the game itself finds no seat clips for the weapon, the lookup is made
-//! with the pistol's key in a stand-in block. The game then keeps the weapon in the player's hand,
-//! starts its own drive-by task with it and plays its own pistol drive-by animations; the shots
-//! are the weapon's own (the clip empties, the game's damage). Every other ped, and the player on
-//! foot, are untouched.
+//! The fix:
+//! 1. A detour on `WeaponAnim_LookupSet`: for the player only, only while seated/mounted in a
+//!    vehicle (`PedComponent71` flags `0x20 | 0x800`, matching `sub_144E589B0`), and only when the
+//!    game itself finds no seat clips for the weapon, the lookup is made with the pistol's key in a
+//!    stand-in block.
+//! 2. A detour on `GetSeatDriveByEntry` (`sub_1451E0D00`, `0x1451E0D00`, inner helper behind
+//!    `GetSeatDriveByInfo` `0x1451E0CE0` and `GetSeatDriveByLayoutHash` `0x1450E18B0`): caches a
+//!    verified, driver-enabled, clip-bearing `CVehicleDriveByInfo` entry from static
+//!    `vehiclelayouts.meta` memory whenever any ped passes `DriveBy_HasSeatClips`, and lends it
+//!    to the seated/mounted player when their bike/seat has no drive-by info, sets the driver-
+//!    disable flag (`0x40`), or fails `DriveBy_HasSeatClips`. That lets `sub_1450E18B0`,
+//!    `WeaponAnim_LookupSet`, `DriveBy_HasSeatClips`, the MoVE clipset resolver (`sub_143605AC0`),
+//!    and `TaskPlayerDriveBy` (191) run natively on bikes with real aiming/shooting animations and
+//!    full-auto firing.
+//! 3. A paired detour on `DriveBy_HasSeatClips`: promotes verified seat entries into the cache; if
+//!    a bike/seat still rejects a firearm, enables drive-by info borrowing and retries natively
+//!    once. Only if it still returns `0` (e.g. before any car seat has been cached) does it
+//!    override to `1` so the gun stays in hand and the mod's fallback shooter can fire seamlessly.
+//!    Every other ped, and the player on foot, are untouched.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use viper_rt::engine::rd;
 use viper_rt::hooks;
@@ -39,76 +58,267 @@ const LOOKUP_PROLOGUE: [u8; 19] = [
 ];
 /// `bool DriveBy_HasSeatClips(CPed* ped, WeaponAnimInfo* info)`.
 const SEAT_CLIPS_RVA: u32 = 0x0146_6E70;
-const SEAT_CLIPS_SIG: [u8; 17] = [
+/// push r15/r14/r12/rsi/rdi/rbp/rbx; sub rsp, 0x180 (17 bytes, no RIP-relative bytes).
+const SEAT_CLIPS_PROLOGUE: [u8; 17] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x01,
     0x00, 0x00,
 ];
-/// `PedComponent71* GetPedComponent71(u32 entityId)`: byte +0x10 bit 0x20 = in a vehicle (what
-/// the in-vehicle task itself tests before it reads the vehicle at +0x898).
+/// `DriveBySeatEntry* GetSeatDriveByEntry(CPed* ped, u32 layoutHash, SeatInfo* seat)` (`0x1451E0D00`).
+/// Called by `GetSeatDriveByInfo` (`0x1451E0CE0`, which returns `*(entry + 0x10)`),
+/// `GetSeatDriveByLayoutHash` (`0x1450E18B0`), and `TaskPlayerDriveBy` (`sub_140FE2110`).
+const SEAT_DRIVEBY_RVA: u32 = 0x051E_0D00;
+/// push r14/rsi/rdi/rbp/rbx; sub rsp, 0x20; mov ebp, [rcx+0x9C] (16 bytes, no RIP-relative bytes).
+const SEAT_DRIVEBY_PROLOGUE: [u8; 16] = [
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xA9, 0x9C, 0x00, 0x00, 0x00,
+];
+/// Standard seated vehicle drive-by layout hash (`1470102216` = `0x579F_FAC8`, verified in
+/// `GetSeatDriveByEntry` `0x1451E0D57`, `GetSeatDriveByLayoutHash` `0x1450E1955`, and
+/// `TaskPlayerDriveBy` `0x140FE21B7`).
+pub(crate) const LAYOUT_HASH_STANDARD_SEAT: u32 = 0x579F_FAC8;
+/// `CVehicleMetadataMgr` layout table lookup helper (`0x1451E0DB0`), used to verify the
+/// `LAYOUT_MGR_RVA` / `LAYOUT_POOL_BASE_RVA` globals for cold-start bike bootstrapping.
+const LAYOUT_LOOKUP_RVA: u32 = 0x051E_0DB0;
+const LAYOUT_LOOKUP_SIG: [u8; 17] = [
+    0x56, 0x57, 0x85, 0xC9, 0x0F, 0x84, 0xBF, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x05, 0x47, 0xED,
+    0xE0, 0x04,
+];
+/// Global pointer to the seat drive-by layout manager (`0x149FEFB08`, loaded at `0x1451E0DBA`).
+const LAYOUT_MGR_RVA: u32 = 0x09FE_FB08;
+/// Global pool base for 32-bit layout table offsets (`0x14AB83EC0`, loaded at `0x1451E0DE9`).
+const LAYOUT_POOL_BASE_RVA: u32 = 0x0AB8_3EC0;
+/// Offset of `CVehicleDriveByInfo*` inside the entry returned by `sub_1451E0D00`.
+const ENTRY_INFO_OFFSET: usize = 0x10;
+/// Offset of the seat layout ID (`u32`) inside `CVehicleDriveByInfo`.
+const DRIVEBY_INFO_LAYOUT_ID_OFFSET: usize = 0x08;
+/// Offset of the primary MoVE clipset hash (`u32`) inside `CVehicleDriveByInfo` (`0x140323FA2`).
+const DRIVEBY_INFO_CLIPSET_OFFSET: usize = 0x10;
+/// Offset of the `u32` seat drive-by flags inside `CVehicleDriveByInfo`:
+/// - `*(u32*)(info + 0x18) & 0x0400_0008 == 0x08` aborts `TaskPlayerDriveBy` (`0x140FE21CD`)
+/// - `*(u8*)(info + 0x19) & 0x40` disables driver drive-by (`0x141466F89`)
+/// - `*(u8*)(info + 0x1A) & 0x40` aborts `TaskPlayerDriveBy` (`0x140FE220A`)
+const DRIVEBY_INFO_FLAGS_U32_OFFSET: usize = 0x18;
+const DRIVEBY_INFO_DRIVER_DISABLE_BIT: u8 = 0x40;
+const DRIVEBY_INFO_TASK_BLOCK_MASK: u32 = 0x0400_0008;
+const DRIVEBY_INFO_TASK_BLOCK_VAL: u32 = 0x0000_0008;
+const DRIVEBY_INFO_TASK_BLOCK_B_BIT: u8 = 0x40;
+/// `PedComponent71* GetPedComponent71(u32 entityId)`: dword +0x10 bit 0x20 = seated in a vehicle,
+/// bit 0x800 = mounted seat (matching `sub_144E589B0` in game 1.0.2.1).
 const COMP71_RVA: u32 = 0x04DD_7540;
 const COMP71_SIG: [u8; 16] = [
     0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81,
     0xE1,
 ];
 const COMP71_FLAGS: usize = 0x10;
-const COMP71_IN_VEHICLE: u8 = 0x20;
+const COMP71_IN_VEHICLE: u32 = 0x20;
+const COMP71_ON_MOUNT: u32 = 0x800;
 const ENTITY_ID: usize = 0x9C;
-/// The pistol's animation key: its set has drive-by clips for every seat we tried.
+/// The pistol's animation key: its set has drive-by clips for standard vehicle seats.
 const PISTOL_ANIM_KEY: u32 = 0xDF1F_5308;
 const ANIM_KEY: usize = 0x20;
 
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_SEAT_CLIPS: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_SEAT_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 /// Lookups answered with the pistol's set (for the log).
 static BORROWED: AtomicU32 = AtomicU32::new(0);
+/// `DriveBy_HasSeatClips` calls overridden to `1` on seats/bikes that rejected even the pistol set.
+static SEAT_OVERRIDES: AtomicU32 = AtomicU32::new(0);
+/// Timestamp (`sys::now_ms()`) of the most recent `seat_clips_hook` override for the current vehicle.
+static LAST_SEAT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+/// Most recent driver-enabled seat drive-by entry observed from `sub_1451E0D00`.
+static CANDIDATE_DRIVEBY_ENTRY: AtomicUsize = AtomicUsize::new(0);
+/// Driver-enabled, clip-bearing `DriveBySeatEntry*` from static `vehiclelayouts.meta`.
+static CACHED_DRIVEBY_ENTRY: AtomicUsize = AtomicUsize::new(0);
+/// Whether `CACHED_DRIVEBY_ENTRY` has been live-verified by `DriveBy_HasSeatClips` returning `1`.
+static CACHED_VERIFIED: AtomicBool = AtomicBool::new(false);
+/// Whether `LAYOUT_LOOKUP_RVA` (`0x1451E0DB0`) matched so `CVehicleMetadataMgr` scanning is safe.
+static LAYOUT_MGR_OK: AtomicBool = AtomicBool::new(false);
+/// Whether we already ran the one-shot `CVehicleMetadataMgr` bootstrap scan in `ensure_cached_driveby_entry`.
+static BOOTSTRAP_SCAN_DONE: AtomicBool = AtomicBool::new(false);
+/// Whether we already ran the one-shot `CVehicleMetadataMgr` verified scan in `seat_clips_hook`.
+static METADATA_SCAN_DONE: AtomicBool = AtomicBool::new(false);
+/// Set for the current bike/vehicle session when its own seat entry failed `DriveBy_HasSeatClips`,
+/// instructing `seat_driveby_hook` to lend `CACHED_DRIVEBY_ENTRY` for real drive-by animations.
+static BORROW_DRIVEBY_INFO: AtomicBool = AtomicBool::new(false);
+/// Whether `seat_clips_hook` already tried a one-shot forced-borrow retry for the current vehicle.
+static BORROW_RETRY_TRIED: AtomicBool = AtomicBool::new(false);
+/// Number of times a bike/seat borrowed `CACHED_DRIVEBY_ENTRY` for native drive-by animations.
+static DRIVEBY_INFO_BORROWED: AtomicU32 = AtomicU32::new(0);
 /// Threads inside our own seat-clip check (its inner lookup must see the weapon's real key).
 static IN_CHECK: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 #[repr(C, align(16))]
 struct KeyBlock([u32; 16]);
 
+/// Pure check matching `sub_144E589B0`: seated in a vehicle (`0x20`) or mounted (`0x800`).
+pub(crate) const fn is_in_vehicle_flags(flags: u32) -> bool {
+    (flags & (COMP71_IN_VEHICLE | COMP71_ON_MOUNT)) != 0
+}
+
+/// Pure decision for whether `lookup_hook` should lend the pistol animation key.
+pub(crate) const fn should_borrow_pistol_key(
+    enabled: bool,
+    ped_matches: bool,
+    key: u32,
+    in_check: bool,
+    in_vehicle: bool,
+    game_has_clips: Option<bool>,
+) -> bool {
+    enabled
+        && ped_matches
+        && key != 0
+        && key != PISTOL_ANIM_KEY
+        && !in_check
+        && in_vehicle
+        && matches!(game_has_clips, Some(false))
+}
+
+/// Pure check: whether a `CVehicleDriveByInfo*` is non-null, has a non-zero layout ID and primary
+/// MoVE clipset hash, allows driver drive-by (`+0x19 & 0x40 == 0`), and clears both
+/// `TaskPlayerDriveBy` abort flags (`+0x18 & 0x0400_0008 != 0x08` and `+0x1A & 0x40 == 0`).
+pub(crate) const fn is_valid_driver_driveby_info(
+    info: usize,
+    flags_u32: u32,
+    layout_id: u32,
+    clip_set_hash: u32,
+) -> bool {
+    let driver_disabled = ((flags_u32 >> 8) as u8 & DRIVEBY_INFO_DRIVER_DISABLE_BIT) != 0;
+    let task_blocked_a = (flags_u32 & DRIVEBY_INFO_TASK_BLOCK_MASK) == DRIVEBY_INFO_TASK_BLOCK_VAL;
+    let task_blocked_b = ((flags_u32 >> 16) as u8 & DRIVEBY_INFO_TASK_BLOCK_B_BIT) != 0;
+    info != 0
+        && layout_id != 0
+        && clip_set_hash != 0
+        && !driver_disabled
+        && !task_blocked_a
+        && !task_blocked_b
+}
+
+/// Pure decision for whether `seat_driveby_hook` should substitute the cached verified car/seat
+/// `DriveBySeatEntry*` for the player's current vehicle seat (enabling real aiming/shooting
+/// animations on bikes/seats whose own layout lacks drive-by clips or disables driver drive-by).
+pub(crate) const fn should_borrow_driveby_entry(
+    enabled: bool,
+    ped_matches: bool,
+    layout_hash: u32,
+    in_vehicle: bool,
+    cached_entry: usize,
+    force_borrow: bool,
+    real_entry_valid: bool,
+) -> bool {
+    enabled
+        && ped_matches
+        && layout_hash == LAYOUT_HASH_STANDARD_SEAT
+        && in_vehicle
+        && cached_entry != 0
+        && (force_borrow || !real_entry_valid)
+}
+
+/// Pure decision for whether `seat_clips_hook` should override a `0` result from
+/// `DriveBy_HasSeatClips` (e.g. on motorcycles/bikes whose seat flags, allowlist, or clip table
+/// reject firearms even after lending the pistol key).
+pub(crate) const fn should_override_seat_clips(
+    enabled: bool,
+    ped_matches: bool,
+    key: u32,
+    in_check: bool,
+    in_vehicle: bool,
+    real_result: u8,
+) -> bool {
+    real_result == 0 && enabled && ped_matches && key != 0 && !in_check && in_vehicle
+}
+
+fn readable_range(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(r) = sys::query(addr) else {
+        return false;
+    };
+    r.readable() && addr.checked_add(len).is_some_and(|end| end <= r.base + r.size)
+}
+
 fn bytes_match(rva: u32, sig: &[u8]) -> bool {
     let addr = game_addr(rva);
-    let Some(r) = sys::query(addr) else { return false };
-    if !r.readable() || addr + sig.len() > r.base + r.size {
+    if !readable_range(addr, sig.len()) {
         return false;
     }
     // SAFETY: committed, readable, in range.
     unsafe { core::slice::from_raw_parts(addr as *const u8, sig.len()) == sig }
 }
 
-/// Installs the detour once. Returns a line for the log.
+/// Installs the detours once. Returns a line for the log.
 pub fn install() -> &'static str {
     if READY.load(Ordering::Acquire) {
         return "already installed";
     }
-    if !bytes_match(SEAT_CLIPS_RVA, &SEAT_CLIPS_SIG) || !bytes_match(COMP71_RVA, &COMP71_SIG) {
+    if !bytes_match(SEAT_CLIPS_RVA, &SEAT_CLIPS_PROLOGUE) || !bytes_match(COMP71_RVA, &COMP71_SIG) {
         return "not installed: this game build differs (seat-clip check or ped component not where expected)";
     }
     // SAFETY: the prologue is checked by detour_prologue; the replacement has the same ABI.
-    let r = unsafe {
+    let lookup_res = unsafe {
         hooks::detour_prologue(
             hooks::game_base(),
             hooks::game_size(),
             LOOKUP_RVA,
             &LOOKUP_PROLOGUE,
             lookup_hook as *const c_void,
-            Some(&ORIGINAL),
+            Some(&ORIGINAL_LOOKUP),
         )
     };
-    match r {
-        Ok(Some(_)) => {
-            READY.store(true, Ordering::Release);
-            "installed"
+    match lookup_res {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return "not installed: the weapon animation lookup is already hooked (another copy of this mod?)"
         }
-        Ok(None) => "not installed: the weapon animation lookup is already hooked (another copy of this mod?)",
-        Err(_) => "not installed: the weapon animation lookup's code differs from this game build",
+        Err(_) => {
+            return "not installed: the weapon animation lookup's code differs from this game build"
+        }
+    }
+
+    // SAFETY: SEAT_CLIPS_PROLOGUE is 17 bytes with no RIP-relative instructions; same ABI.
+    let seat_res = unsafe {
+        hooks::detour_prologue(
+            hooks::game_base(),
+            hooks::game_size(),
+            SEAT_CLIPS_RVA,
+            &SEAT_CLIPS_PROLOGUE,
+            seat_clips_hook as *const c_void,
+            Some(&ORIGINAL_SEAT_CLIPS),
+        )
+    };
+    // SAFETY: SEAT_DRIVEBY_PROLOGUE is 16 bytes with no RIP-relative instructions; same ABI.
+    let driveby_ok = bytes_match(SEAT_DRIVEBY_RVA, &SEAT_DRIVEBY_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    SEAT_DRIVEBY_RVA,
+                    &SEAT_DRIVEBY_PROLOGUE,
+                    seat_driveby_hook as *const c_void,
+                    Some(&ORIGINAL_SEAT_DRIVEBY),
+                )
+            },
+            Ok(Some(_))
+        );
+    LAYOUT_MGR_OK.store(
+        bytes_match(LAYOUT_LOOKUP_RVA, &LAYOUT_LOOKUP_SIG),
+        Ordering::Release,
+    );
+    READY.store(true, Ordering::Release);
+    match (seat_res, driveby_ok) {
+        (Ok(Some(_)), true) => "installed (lookup + seat-clips + seat-driveby)",
+        (Ok(Some(_)), false) => "installed (lookup + seat-clips)",
+        (Ok(None), true) => "installed (lookup + seat-driveby; seat-clips already hooked)",
+        (Ok(None), false) => "installed (lookup only; seat-clips already hooked)",
+        (Err(_), _) => "installed (lookup only; seat-clips prologue mismatch)",
     }
 }
 
-/// The player's ped (0 = none) and whether borrowing is on. Called from the mod's tick.
+/// The player's ped (0 = none) and whether borrowing/seat-override is on. Called from the mod's tick.
 pub fn set_player(ped: usize, enabled: bool) {
     PLAYER.store(ped, Ordering::Release);
     ENABLED.store(enabled, Ordering::Release);
@@ -118,24 +328,60 @@ pub fn borrowed() -> u32 {
     BORROWED.load(Ordering::Relaxed)
 }
 
+pub fn seat_overrides() -> u32 {
+    SEAT_OVERRIDES.load(Ordering::Relaxed)
+}
+
+pub fn driveby_info_borrowed() -> u32 {
+    DRIVEBY_INFO_BORROWED.load(Ordering::Relaxed)
+}
+
+/// Timestamp (`sys::now_ms()`) of the last `seat_clips_hook` override, or `0` if none since reset.
+pub fn last_seat_override_ms() -> u64 {
+    LAST_SEAT_OVERRIDE_MS.load(Ordering::Acquire)
+}
+
+/// Clears the per-vehicle seat-override & borrowed-layout flags (called on vehicle exit or change).
+pub fn reset_seat_override() {
+    LAST_SEAT_OVERRIDE_MS.store(0, Ordering::Release);
+    BORROW_DRIVEBY_INFO.store(false, Ordering::Release);
+    BORROW_RETRY_TRIED.store(false, Ordering::Release);
+}
+
+/// Pure check: whether `seat_clips_hook` had to override `DriveBy_HasSeatClips` during the current
+/// vehicle session (indicating the seat/bike has no native drive-by clips even for pistols).
+pub(crate) const fn is_seat_override_active(last_override_ms: u64, entered_veh_ms: u64) -> bool {
+    last_override_ms != 0 && last_override_ms >= entered_veh_ms
+}
+
 fn in_vehicle(ped: usize) -> bool {
     // SAFETY: `ped` is the live player ped the game passed in; the accessor's bytes were checked.
     unsafe {
         let comp71: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(COMP71_RVA));
         let c = comp71(rd::<u32>(ped + ENTITY_ID));
-        c != 0 && rd::<u8>(c + COMP71_FLAGS) & COMP71_IN_VEHICLE != 0
+        c != 0 && is_in_vehicle_flags(rd::<u32>(c + COMP71_FLAGS))
     }
 }
 
+fn thread_in_check(tid: u32) -> bool {
+    IN_CHECK.iter().any(|s| s.load(Ordering::Acquire) == tid)
+}
+
 /// Whether the game itself has seat clips for `info` (our hook passes the real key through while
-/// this thread is inside the check).
+/// this thread is inside the check, and calls the unhooked `DriveBy_HasSeatClips` trampoline).
 fn game_has_seat_clips(ped: usize, info: usize, tid: u32) -> Option<bool> {
     let slot = IN_CHECK
         .iter()
         .find(|s| s.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed).is_ok())?;
+    let target = ORIGINAL_SEAT_CLIPS.load(Ordering::Acquire);
+    let check_addr = if target != 0 {
+        target
+    } else {
+        game_addr(SEAT_CLIPS_RVA)
+    };
     // SAFETY: the check's bytes were verified at install; same arguments the game passes it.
     let ok = unsafe {
-        let check: extern "C" fn(usize, usize) -> u8 = core::mem::transmute(game_addr(SEAT_CLIPS_RVA));
+        let check: extern "C" fn(usize, usize) -> u8 = core::mem::transmute(check_addr);
         check(ped, info) != 0
     };
     slot.store(0, Ordering::Release);
@@ -143,23 +389,311 @@ fn game_has_seat_clips(ped: usize, info: usize, tid: u32) -> Option<bool> {
 }
 
 extern "C" fn lookup_hook(out: *mut u32, ped: usize, info: usize, extra: usize) -> usize {
-    // SAFETY: ORIGINAL is published before the entry is patched.
+    // SAFETY: ORIGINAL_LOOKUP is published before the entry is patched.
     let original: extern "C" fn(*mut u32, usize, usize, usize) -> usize =
-        unsafe { core::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
-    if ENABLED.load(Ordering::Acquire) && ped != 0 && info != 0 && ped == PLAYER.load(Ordering::Acquire) {
+        unsafe { core::mem::transmute(ORIGINAL_LOOKUP.load(Ordering::Acquire)) };
+    let enabled = ENABLED.load(Ordering::Acquire);
+    let ped_matches = ped != 0 && info != 0 && ped == PLAYER.load(Ordering::Acquire);
+    if enabled && ped_matches {
         let tid = sys::thread_id();
         // SAFETY: `info` is the game's weapon anim info for this call.
         let key = unsafe { rd::<u32>(info + ANIM_KEY) };
-        if key != PISTOL_ANIM_KEY
-            && !IN_CHECK.iter().any(|s| s.load(Ordering::Acquire) == tid)
-            && in_vehicle(ped)
-            && game_has_seat_clips(ped, info, tid) == Some(false)
-        {
-            let mut stand_in = KeyBlock([0; 16]);
-            stand_in.0[ANIM_KEY / 4] = PISTOL_ANIM_KEY;
-            BORROWED.fetch_add(1, Ordering::Relaxed);
-            return original(out, ped, &stand_in as *const KeyBlock as usize, extra);
+        let in_chk = thread_in_check(tid);
+        if key != 0 && key != PISTOL_ANIM_KEY && !in_chk && in_vehicle(ped) {
+            let has_clips = game_has_seat_clips(ped, info, tid);
+            if should_borrow_pistol_key(enabled, ped_matches, key, in_chk, true, has_clips) {
+                let mut stand_in = KeyBlock([0; 16]);
+                stand_in.0[ANIM_KEY / 4] = PISTOL_ANIM_KEY;
+                BORROWED.fetch_add(1, Ordering::Relaxed);
+                return original(out, ped, &stand_in as *const KeyBlock as usize, extra);
+            }
         }
     }
     original(out, ped, info, extra)
+}
+
+/// Fast, zero-syscall canonical user-mode pointer check (aligned, above 64 KB null-guard page).
+#[inline]
+pub(crate) const fn is_canonical_user_ptr(addr: usize) -> bool {
+    addr >= 0x1_0000 && addr < 0x0000_8000_0000_0000 && (addr & 0x7) == 0
+}
+
+/// Zero-syscall validation for a `DriveBySeatEntry*` just returned by RAGE9's own
+/// `GetSeatDriveByEntry` (`0x1451E0D00`). RAGE9's own `GetSeatDriveByInfo` (`0x1451E0CE0`)
+/// dereferences `*(entry + 0x10)` directly with only a null check, so calling `VirtualQueryEx`
+/// (`sys::query`) on this hot path is both unnecessary and catastrophically slow under kernel
+/// VAD lock contention.
+#[inline]
+fn is_entry_valid_driver_info_fast(entry: usize) -> bool {
+    if !is_canonical_user_ptr(entry) {
+        return false;
+    }
+    // SAFETY: `entry` was just returned by RAGE9's own `GetSeatDriveByEntry` from static
+    // `vehiclelayouts.meta` memory.
+    let info = unsafe { rd::<usize>(entry + ENTRY_INFO_OFFSET) };
+    if !is_canonical_user_ptr(info) {
+        return false;
+    }
+    // SAFETY: `info` is RAGE9's own `CVehicleDriveByInfo*` inside static `vehiclelayouts.meta`.
+    let layout_id = unsafe { rd::<u32>(info + DRIVEBY_INFO_LAYOUT_ID_OFFSET) };
+    let clip_set_hash = unsafe { rd::<u32>(info + DRIVEBY_INFO_CLIPSET_OFFSET) };
+    let flags_u32 = unsafe { rd::<u32>(info + DRIVEBY_INFO_FLAGS_U32_OFFSET) };
+    is_valid_driver_driveby_info(info, flags_u32, layout_id, clip_set_hash)
+}
+
+/// Checked validation using `VirtualQueryEx`, used ONLY during the one-shot cold-start
+/// `CVehicleMetadataMgr` scan (`scan_metadata_driveby_entries`).
+fn is_entry_valid_driver_info_checked(entry: usize) -> bool {
+    if !readable_range(entry, ENTRY_INFO_OFFSET + 8) {
+        return false;
+    }
+    // SAFETY: `entry` is readable and points into static `vehiclelayouts.meta`.
+    let info = unsafe { rd::<usize>(entry + ENTRY_INFO_OFFSET) };
+    if !readable_range(info, DRIVEBY_INFO_FLAGS_U32_OFFSET + 4) {
+        return false;
+    }
+    // SAFETY: `info` is readable `CVehicleDriveByInfo*` inside static `vehiclelayouts.meta`.
+    let layout_id = unsafe { rd::<u32>(info + DRIVEBY_INFO_LAYOUT_ID_OFFSET) };
+    let clip_set_hash = unsafe { rd::<u32>(info + DRIVEBY_INFO_CLIPSET_OFFSET) };
+    let flags_u32 = unsafe { rd::<u32>(info + DRIVEBY_INFO_FLAGS_U32_OFFSET) };
+    is_valid_driver_driveby_info(info, flags_u32, layout_id, clip_set_hash)
+}
+
+/// Visits valid driver-enabled `DriveBySeatEntry*` pointers in `CVehicleMetadataMgr` (matching
+/// `sub_1451E0DB0` + `sub_1451E0E80`), stopping as soon as `visitor` returns `true`.
+/// Enables cold-start bike drive-by animations even if the player never entered a car first.
+fn scan_metadata_driveby_entries<F: FnMut(usize) -> bool>(mut visitor: F) -> bool {
+    if !LAYOUT_MGR_OK.load(Ordering::Acquire) {
+        return false;
+    }
+    let mgr_slot = game_addr(LAYOUT_MGR_RVA);
+    let pool_slot = game_addr(LAYOUT_POOL_BASE_RVA);
+    if !readable_range(mgr_slot, 8) || !readable_range(pool_slot, 8) {
+        return false;
+    }
+    // SAFETY: `LAYOUT_LOOKUP_SIG` verified `0x1451E0DB0` loads these exact globals.
+    let mgr = unsafe { rd::<usize>(mgr_slot) };
+    let pool_base = unsafe { rd::<usize>(pool_slot) };
+    if !readable_range(mgr, 0x20) || pool_base == 0 {
+        return false;
+    }
+    // SAFETY: `mgr + 0x14` is `u32 count`, `mgr + 0x18` is `u32* offsets` (per `0x1451E0DD8`).
+    let count = unsafe { rd::<u32>(mgr + 0x14) } as usize;
+    let offsets = unsafe { rd::<usize>(mgr + 0x18) };
+    if count == 0 || count > 4096 || !readable_range(offsets, count * 4) {
+        return false;
+    }
+    let mut visited = 0usize;
+    for i in 0..count {
+        // SAFETY: `offsets + i*4` is within the verified readable range.
+        let off = unsafe { rd::<u32>(offsets + i * 4) };
+        if off == 0 {
+            continue;
+        }
+        let table = pool_base.wrapping_add(off as usize);
+        if !readable_range(table, 0x70) {
+            continue;
+        }
+        // `0x1451E0E6E`: active/loaded flag at `table + 0x19`.
+        let active = unsafe { rd::<u8>(table + 0x19) };
+        if active == 0 {
+            continue;
+        }
+        // `0x1451E0F6F`: default `DriveBySeatEntry*` at `table + 0x28`.
+        let default_entry = unsafe { rd::<usize>(table + 0x28) };
+        if is_entry_valid_driver_info_checked(default_entry) {
+            visited += 1;
+            if visitor(default_entry) {
+                return true;
+            }
+            if visited >= 64 {
+                return false;
+            }
+        }
+        // `0x1451E0EA1`: seat-keyed `(u64, DriveBySeatEntry*)` pairs at `table + 0x60` (count `u16` at `+0x68`).
+        let pair_count = (unsafe { rd::<u16>(table + 0x68) } as usize).min(16);
+        let pairs = unsafe { rd::<usize>(table + 0x60) };
+        if pair_count > 0 && readable_range(pairs, pair_count * 16) {
+            for j in 0..pair_count {
+                let entry = unsafe { rd::<usize>(pairs + j * 16 + 8) };
+                if entry != default_entry && is_entry_valid_driver_info_checked(entry) {
+                    visited += 1;
+                    if visitor(entry) {
+                        return true;
+                    }
+                    if visited >= 64 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns a cached `DriveBySeatEntry*`, bootstrapping from `CANDIDATE_DRIVEBY_ENTRY` or a
+/// one-shot `CVehicleMetadataMgr` scan on cold start if needed. Always O(1) after the first call.
+fn ensure_cached_driveby_entry() -> usize {
+    let cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    let cand = CANDIDATE_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    if cand != 0 {
+        let _ = CACHED_DRIVEBY_ENTRY.compare_exchange(0, cand, Ordering::AcqRel, Ordering::Relaxed);
+        return CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    }
+    if BOOTSTRAP_SCAN_DONE.swap(true, Ordering::AcqRel) {
+        return 0;
+    }
+    let mut found = 0usize;
+    scan_metadata_driveby_entries(|entry| {
+        found = entry;
+        true
+    });
+    if found != 0 {
+        let _ = CACHED_DRIVEBY_ENTRY.compare_exchange(0, found, Ordering::AcqRel, Ordering::Relaxed);
+        return CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+    }
+    0
+}
+
+extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) -> usize {
+    // SAFETY: ORIGINAL_SEAT_DRIVEBY is published before the entry is patched.
+    let original: extern "C" fn(usize, u32, usize) -> usize =
+        unsafe { core::mem::transmute(ORIGINAL_SEAT_DRIVEBY.load(Ordering::Relaxed)) };
+    let real = original(ped, layout_hash, seat_info);
+
+    // O(1) fast exit for non-standard layout hashes (zero memory reads, zero syscalls).
+    if layout_hash != LAYOUT_HASH_STANDARD_SEAT {
+        return real;
+    }
+
+    let is_player = ped != 0 && ped == PLAYER.load(Ordering::Relaxed);
+    if !is_player {
+        // Harvest a driver-enabled standard-seat entry from ambient NPCs until one is live-verified,
+        // using zero-syscall pointer checks. Once verified, non-player peds do 0 pointer reads.
+        if real != 0
+            && !CACHED_VERIFIED.load(Ordering::Relaxed)
+            && is_entry_valid_driver_info_fast(real)
+        {
+            CANDIDATE_DRIVEBY_ENTRY.store(real, Ordering::Release);
+        }
+        return real;
+    }
+
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    if !enabled {
+        return real;
+    }
+
+    // Fast path when forced borrowing is active for the player's current bike/seat.
+    let force = BORROW_DRIVEBY_INFO.load(Ordering::Acquire);
+    if force {
+        let cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+        if cached != 0 && in_vehicle(ped) {
+            return cached;
+        }
+    }
+
+    let real_valid = is_entry_valid_driver_info_fast(real);
+    if real_valid {
+        if !CACHED_VERIFIED.load(Ordering::Relaxed) {
+            CANDIDATE_DRIVEBY_ENTRY.store(real, Ordering::Release);
+        }
+        return real;
+    }
+
+    if in_vehicle(ped) {
+        let cached = ensure_cached_driveby_entry();
+        if should_borrow_driveby_entry(enabled, true, layout_hash, true, cached, force, false) {
+            DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
+            return cached;
+        }
+    }
+    real
+}
+
+extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
+    // SAFETY: ORIGINAL_SEAT_CLIPS is published before the entry is patched.
+    let original: extern "C" fn(usize, usize) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_SEAT_CLIPS.load(Ordering::Relaxed)) };
+    let real = original(ped, info);
+    if real != 0 {
+        // A seat's `CVehicleDriveByInfo` just passed `DriveBy_HasSeatClips` natively: mark the
+        // active or candidate entry as live-verified so bikes can reuse it immediately.
+        if !CACHED_VERIFIED.load(Ordering::Relaxed) {
+            let active_cached = CACHED_DRIVEBY_ENTRY.load(Ordering::Acquire);
+            if active_cached != 0 && ped == PLAYER.load(Ordering::Relaxed) {
+                CACHED_VERIFIED.store(true, Ordering::Release);
+            } else {
+                let cand = CANDIDATE_DRIVEBY_ENTRY.load(Ordering::Acquire);
+                if cand != 0 {
+                    CACHED_DRIVEBY_ENTRY.store(cand, Ordering::Release);
+                    CACHED_VERIFIED.store(true, Ordering::Release);
+                }
+            }
+        }
+        return real;
+    }
+    let enabled = ENABLED.load(Ordering::Relaxed);
+    let ped_matches = ped != 0 && info != 0 && ped == PLAYER.load(Ordering::Relaxed);
+    if enabled && ped_matches {
+        let tid = sys::thread_id();
+        // SAFETY: `info` is the game's weapon anim info for this call.
+        let key = unsafe { rd::<u32>(info + ANIM_KEY) };
+        let in_chk = thread_in_check(tid);
+        if !in_chk && key != 0 && in_vehicle(ped) {
+            // 1. If we already have a cached entry and haven't tried forced borrowing for this
+            //    bike/seat yet, enable it and retry `DriveBy_HasSeatClips` natively ONCE.
+            let cached = ensure_cached_driveby_entry();
+            if cached != 0
+                && !BORROW_DRIVEBY_INFO.load(Ordering::Acquire)
+                && !BORROW_RETRY_TRIED.swap(true, Ordering::AcqRel)
+            {
+                BORROW_DRIVEBY_INFO.store(true, Ordering::Release);
+                let retry = original(ped, info);
+                if retry != 0 {
+                    CACHED_VERIFIED.store(true, Ordering::Release);
+                    DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
+                    return retry;
+                }
+                BORROW_DRIVEBY_INFO.store(false, Ordering::Release);
+            }
+            // 2. If the first candidate didn't pass `DriveBy_HasSeatClips` (e.g. cold-start bike
+            //    picked a special/boat layout from `CVehicleMetadataMgr`), run a one-shot verified
+            //    scan over `CVehicleMetadataMgr` until RAGE9 itself confirms a clip-bearing entry.
+            if !CACHED_VERIFIED.load(Ordering::Acquire)
+                && !METADATA_SCAN_DONE.swap(true, Ordering::AcqRel)
+            {
+                let mut verified_entry = 0usize;
+                scan_metadata_driveby_entries(|entry| {
+                    CACHED_DRIVEBY_ENTRY.store(entry, Ordering::Release);
+                    BORROW_DRIVEBY_INFO.store(true, Ordering::Release);
+                    if original(ped, info) != 0 {
+                        verified_entry = entry;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if verified_entry != 0 {
+                    CACHED_DRIVEBY_ENTRY.store(verified_entry, Ordering::Release);
+                    CACHED_VERIFIED.store(true, Ordering::Release);
+                    BORROW_DRIVEBY_INFO.store(true, Ordering::Release);
+                    DRIVEBY_INFO_BORROWED.fetch_add(1, Ordering::Relaxed);
+                    return 1;
+                }
+                CACHED_DRIVEBY_ENTRY.store(0, Ordering::Release);
+                BORROW_DRIVEBY_INFO.store(false, Ordering::Release);
+            }
+            // 3. Last-resort override: keep the gun in hand so the fallback shooter can fire.
+            if should_override_seat_clips(enabled, ped_matches, key, in_chk, true, real) {
+                SEAT_OVERRIDES.fetch_add(1, Ordering::Relaxed);
+                LAST_SEAT_OVERRIDE_MS.store(sys::now_ms(), Ordering::Release);
+                return 1;
+            }
+        }
+    }
+    real
 }
