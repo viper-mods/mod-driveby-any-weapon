@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.3-beta.12
+
+- **Fixed: Motorcycle (`vtype=7`) `IsPlayerAimingInVehicle` (`0x14089E730`) reading wrong aim control (`[control + 0x2CD8]` vs car `[control + 0x2EEC]`):**
+  - `v0.3.3-beta.11` telemetry confirmed a major breakthrough: `ChooseDriveByState` transitioned
+    `1 -> 2` (`cds=178/515`), `CanDoDriveBy` passed natively all 203 times (`cdd=0/203`), and
+    `IsPlayerFiringInVehicle` bridged fire input (`fi=24`).
+  - Disassembly of `IsPlayerAimingInVehicle` (`0x14089E730` -> `0x14089F3F0` -> `GetVehAimControl`
+    `0x140D2F570`, jump table `0x14674C3F4`) revealed that just like `GetVehFireControl`,
+    motorcycles (`vtype=7`) read `[control + 0x2CD8]` instead of car `[control + 0x2EEC]`. As a
+    result, all 45 callers — including `CTaskAimGunVehicleDriveBy::WantsToAim` (`0x14178FFF0` ->
+    `0x14179007A`) and `UpdatePedVehWeaponFlag` (`0x141A6F768`, `0x141A6F89D`) — received `0`,
+    causing `CTaskAimGunVehicleDriveBy` (`0x1446D1750`) to immediately exit to Outro (`State 1`).
+  - Added a player-only, in-vehicle-only detour on `IsPlayerAimingInVehicle` (`0x14089E730`,
+    16-byte verified prologue, zero RIP-relative bytes) bridging `PLAYER_AIM_INPUT || PLAYER_FIRE_INPUT`,
+    plus a read-only `s2` telemetry counter on `CTaskPlayerDriveBy::State_2_OnEnter` (`0x144ACB540`,
+    18-byte verified prologue).
+
 ## v0.3.3-beta.11
 
 - **Fixed: Motorcycle (`vtype=7`) drive-by fire input mismatch (`0x14089F1C0(7) = 0xA3` vs car `0x128`) causing `IsPlayerFiringInVehicle` (`0x14089F280`) & `ChooseDriveByState` (`0x144AC7B60`) to see `0` while firing:**

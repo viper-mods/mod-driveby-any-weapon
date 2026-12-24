@@ -233,6 +233,26 @@ const CAN_DO_DRIVEBY_PROLOGUE: [u8; 15] = [
 const IS_PLAYER_FIRING_PROLOGUE: [u8; 14] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40,
 ];
+/// `IsPlayerAimingInVehicle(AimCtrl*, u8, u32, u8, u8, u8) -> u8` (`0x14089E730`, game 1.0.2.1):
+/// called by 45 sites including `CTaskAimGunVehicleDriveBy::WantsToAim` (`0x14178FFF0` ->
+/// `0x14179007A`), `UpdatePedVehWeaponFlag` (`0x141A6F768`, `0x141A6F89D`), and
+/// `IsPlayerFiringInVehicle` (`0x14089F3B1`). On motorcycles (`vtype=7`), `GetVehAimControl`
+/// (`0x140D2F570`) reads `[control + 0x2CD8]` instead of car `[control + 0x2EEC]`, returning `0`
+/// even while aiming/firing so `CTaskAimGunVehicleDriveBy` immediately exits to Outro (`State 1`).
+/// Clean 16-byte prologue with zero RIP-relative bytes (`0x14089E730..0x14089E740`).
+const IS_PLAYER_AIMING_PROLOGUE: [u8; 16] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
+    0x28,
+];
+/// `CTaskPlayerDriveBy::State_2_OnEnter(CTask*, CPed*)` (`0x144ACB540`, game 1.0.2.1):
+/// allocates and starts `CTaskVehicleGun` (`0x141098690`). Read-only player-entry telemetry
+/// counter (`s2=N`) confirming whether `State_2` actually started on motorcycles.
+/// Clean 18-byte prologue with zero RIP-relative bytes (`0x144ACB540..0x144ACB552`).
+const STATE2_ENTER_RVA: u32 = 0x04AC_B540;
+const STATE2_ENTER_PROLOGUE: [u8; 18] = [
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x04, 0x00, 0x00, 0xC6, 0x81, 0x35, 0x01,
+    0x00, 0x00, 0x00,
+];
 /// Vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`),
 /// `GetSeatDriveByEntry` (`0x1451E0D00`), and `GetSeatDriveByLayoutHash` (`0x1450E18B0`):
 /// - `0x579F_FAC8` (`1470102216`): standard seated vehicle drive-by
@@ -312,6 +332,8 @@ static ORIGINAL_CAN_USE_CLIPSET: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CHOOSE_DRIVEBY_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CAN_DO_DRIVEBY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_IS_PLAYER_FIRING: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_IS_PLAYER_AIMING: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_STATE2_ENTER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_VEH: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -356,6 +378,11 @@ static CAN_DO_DRIVEBY_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
 static CAN_DO_DRIVEBY_CALLS: AtomicU32 = AtomicU32::new(0);
 /// `IsPlayerFiringInVehicle` (`0x14089F280`) calls bridged (`0 -> 1`) from player's live fire input on bikes.
 static FIRING_BRIDGED: AtomicU32 = AtomicU32::new(0);
+/// `IsPlayerAimingInVehicle` (`0x14089E730`) calls bridged (`0 -> 1`) from player's live aim/fire input on bikes.
+static AIMING_BRIDGED: AtomicU32 = AtomicU32::new(0);
+static AIMING_CALLS: AtomicU32 = AtomicU32::new(0);
+/// `CTaskPlayerDriveBy::State_2_OnEnter` (`0x144ACB540`) entries for the local player ped.
+static STATE2_ENTERS: AtomicU32 = AtomicU32::new(0);
 /// Raw call counters for player-in-vehicle diagnostics (`Ped_HasUsableDriveByGun`, `UpdatePedVehWeaponFlag`, `RequiresAimBeforeFire==1`).
 static USABLE_GUN_CALLS: AtomicU32 = AtomicU32::new(0);
 static VEH_WFLAG_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -850,6 +877,36 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: IS_PLAYER_AIMING_PROLOGUE is 16 bytes with no RIP-relative instructions; same ABI.
+    let is_aiming_ok = bytes_match(PLAYER_AIMING_A_RVA, &IS_PLAYER_AIMING_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    PLAYER_AIMING_A_RVA,
+                    &IS_PLAYER_AIMING_PROLOGUE,
+                    is_player_aiming_hook as *const c_void,
+                    Some(&ORIGINAL_IS_PLAYER_AIMING),
+                )
+            },
+            Ok(Some(_))
+        );
+    // SAFETY: STATE2_ENTER_PROLOGUE is 18 bytes with no RIP-relative instructions; same ABI.
+    let state2_ok = bytes_match(STATE2_ENTER_RVA, &STATE2_ENTER_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    STATE2_ENTER_RVA,
+                    &STATE2_ENTER_PROLOGUE,
+                    state2_enter_hook as *const c_void,
+                    Some(&ORIGINAL_STATE2_ENTER),
+                )
+            },
+            Ok(Some(_))
+        );
     // SAFETY: all 4 call sites verified to be `E8 rel32` targeting `0x1451E0E80` with
     // `(rcx = layoutTable, rdx = CVehicle*) -> DriveBySeatEntry*`.
     let table_calls = [
@@ -907,10 +964,12 @@ pub fn install() -> &'static str {
             && choose_state_ok
             && can_do_driveby_ok
             && is_firing_ok
+            && is_aiming_ok
+            && state2_ok
             && guards_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 18-hook + 4-guard native car+bike drive-by anim pipeline)"
+            "installed (full 20-hook + 4-guard native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -1058,6 +1117,18 @@ pub fn can_do_driveby_unblocked() -> u32 {
 
 pub fn firing_bridged() -> u32 {
     FIRING_BRIDGED.load(Ordering::Relaxed)
+}
+
+pub fn aiming_bridged() -> u32 {
+    AIMING_BRIDGED.load(Ordering::Relaxed)
+}
+
+pub fn aiming_calls() -> u32 {
+    AIMING_CALLS.load(Ordering::Relaxed)
+}
+
+pub fn state2_enters() -> u32 {
+    STATE2_ENTERS.load(Ordering::Relaxed)
 }
 
 pub fn raw_diag_counts() -> (u32, u32, u32, u32, u32, u32, u32) {
@@ -2114,6 +2185,54 @@ extern "C" fn is_player_firing_hook(aim_ctrl: usize, check_block: u8) -> u8 {
         return 1;
     }
     0
+}
+
+/// Detour on `IsPlayerAimingInVehicle` (`0x14089E730`): on motorcycles (`vtype=7`),
+/// `GetVehAimControl` (`0x140D2F570`) reads `[control + 0x2CD8]` instead of car `[control + 0x2EEC]`,
+/// returning `0` while aiming or firing so `CTaskAimGunVehicleDriveBy::WantsToAim` (`0x14178FFF0`),
+/// `UpdatePedVehWeaponFlag` (`0x141A6F630`), and 42 other callers see the player as not aiming and
+/// exit drive-by to Outro (`State 1`). Bridges `PLAYER_AIM_INPUT || PLAYER_FIRE_INPUT` for the
+/// local player in a vehicle.
+extern "C" fn is_player_aiming_hook(
+    aim_ctrl: usize,
+    a2: u8,
+    a3: u32,
+    a4: u8,
+    a5: u8,
+    a6: u8,
+) -> u8 {
+    // SAFETY: ORIGINAL_IS_PLAYER_AIMING is published before the entry is patched.
+    let original: extern "C" fn(usize, u8, u32, u8, u8, u8) -> u8 =
+        unsafe { core::mem::transmute(ORIGINAL_IS_PLAYER_AIMING.load(Ordering::Relaxed)) };
+    let real = original(aim_ctrl, a2, a3, a4, a5, a6);
+    if real != 0 {
+        return real;
+    }
+    if !ENABLED.load(Ordering::Relaxed) || !is_canonical_user_ptr(aim_ctrl) {
+        return 0;
+    }
+    // SAFETY: `aim_ctrl + 8` is `CPed*` (verified at `0x14089E740`).
+    let ped = unsafe { rd::<usize>(aim_ctrl + 8) };
+    if ped != 0 && ped == PLAYER.load(Ordering::Relaxed) && in_vehicle(ped) {
+        AIMING_CALLS.fetch_add(1, Ordering::Relaxed);
+        if PLAYER_AIM_INPUT.load(Ordering::Relaxed) || PLAYER_FIRE_INPUT.load(Ordering::Relaxed) {
+            AIMING_BRIDGED.fetch_add(1, Ordering::Relaxed);
+            return 1;
+        }
+    }
+    0
+}
+
+/// Read-only telemetry hook on `CTaskPlayerDriveBy::State_2_OnEnter` (`0x144ACB540`): counts how
+/// many times the local player actually enters `State_2` (`CTaskVehicleGun`).
+extern "C" fn state2_enter_hook(task: usize, ped: usize) {
+    if ped != 0 && ped == PLAYER.load(Ordering::Relaxed) {
+        STATE2_ENTERS.fetch_add(1, Ordering::Relaxed);
+    }
+    // SAFETY: ORIGINAL_STATE2_ENTER is published before the entry is patched.
+    let original: extern "C" fn(usize, usize) =
+        unsafe { core::mem::transmute(ORIGINAL_STATE2_ENTER.load(Ordering::Relaxed)) };
+    original(task, ped);
 }
 
 extern "C" fn seat_clips_hook(ped: usize, info: usize) -> u8 {
