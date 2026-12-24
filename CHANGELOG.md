@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.3.3-beta.5
+
+- **Fixed: motorcycles / bikes with `CSeatInfo + 0x28 == NULL` skipping `table_driveby_hook` (`0x1451E0E80`):**
+  - Disassembly of all 4 direct `call 0x1451E0E80` sites (`0x1417A08ED`, `0x14360A691`,
+    `0x14360A991`, `0x1446CF034`) revealed that every single one guarded the call with
+    `mov rcx, [rax + 0x28]; test rcx, rcx; je abort` (`0x1417A08E8`, `0x14360A688`, `0x14360A988`,
+    `0x1446CF02B`). On motorcycles where `CSeatInfo + 0x28` (`seatInfo->driveByLayoutTable`) is
+    `NULL`, all 4 sites jumped straight to `abort` without ever reaching `table_driveby_hook`,
+    so the drive-by MoVE clipset was never streamed or loaded and both hands stayed glued to the
+    handlebars.
+  - Added byte-verified NOP patching of those 4 `je` guards (only after all 4 `call 0x1451E0E80`
+    sites are redirected to `table_driveby_hook`) and guarded `table_driveby_hook` against
+    `layout_table == 0` so NPCs/non-player vehicles return `0` (taking the identical `test rax, rax;
+    je abort` path right after the call) while the player's bike receives the verified
+    `DriveBySeatEntry*` and streams/plays the drive-by animation.
+  - Added compact one-shot per-vehicle bike/seat diagnostic logging (`comp71_flags`, `mode_544`,
+    `seat_724`, `db_e4`, `tbl_borrowed`, `seat_override`) for instant telemetry if any further
+    bike edge case remains.
+
 ## v0.3.3-beta.4
 
 - **Fixed: motorcycles / bikes keeping both hands glued to the handlebars (bypassed `GetSeatDriveByEntry`):**

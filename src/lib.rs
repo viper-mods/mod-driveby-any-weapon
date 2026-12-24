@@ -920,13 +920,21 @@ impl State {
                                         .find_model(w)
                                         .map(Self::group_of)
                                         .unwrap_or("Other");
+                                    let (c71_flags, mode_544, seat_724, db_e4) =
+                                        hook::diag_snapshot(me.entity().address());
                                     viper::log!(
-                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms)",
+                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, tbl_b={}, db_b={})",
                                         self.label_for(w),
                                         grp,
                                         pellets,
                                         seat_override_active,
-                                        cooldown
+                                        cooldown,
+                                        c71_flags,
+                                        mode_544,
+                                        seat_724,
+                                        db_e4,
+                                        hook::table_driveby_borrowed(),
+                                        hook::driveby_info_borrowed()
                                     );
                                 }
                             }

@@ -48,6 +48,7 @@ use viper_rt::engine::rd;
 use viper_rt::hooks;
 use viper_rt::link::game_addr;
 use viper_rt::sys;
+use viper_rt::win32;
 
 /// `u32* WeaponAnim_LookupSet(u32* out, CPed* ped, WeaponAnimInfo* info, X* extra)`.
 const LOOKUP_RVA: u32 = 0x009C_9560;
@@ -78,6 +79,15 @@ const SEAT_DRIVEBY_PROLOGUE: [u8; 16] = [
 /// - `0x1446CF034`: `TaskPlayerDriveBy` clipset streamer (`0x1446CEEF0`)
 const TABLE_DRIVEBY_RVA: u32 = 0x051E_0E80;
 const TABLE_DRIVEBY_CALL_SITES: [u32; 4] = [0x017A_08ED, 0x0360_A691, 0x0360_A991, 0x046C_F034];
+/// Verified `je abort` guards (`test rcx, rcx; je ...`) immediately preceding each of the 4
+/// `call 0x1451E0E80` sites. When a bike's `CSeatInfo + 0x28` (`layoutTable`) is `NULL`, these
+/// skipped `table_driveby_hook` completely. After all 4 calls are redirected to `table_driveby_hook`,
+/// NOPing these guards lets `table_driveby_hook(0, veh)` return `0` for NPCs (taking the exact same
+/// `test rax, rax; je abort` right after the call) while lending a verified entry for the player's bike.
+const TABLE_NULL_GUARD_1: (u32, &[u8]) = (0x017A_08E8, &[0x74, 0xDD]);
+const TABLE_NULL_GUARD_2: (u32, &[u8]) = (0x0360_A688, &[0x0F, 0x84, 0x3F, 0x01, 0x00, 0x00]);
+const TABLE_NULL_GUARD_3: (u32, &[u8]) = (0x0360_A988, &[0x0F, 0x84, 0x46, 0x01, 0x00, 0x00]);
+const TABLE_NULL_GUARD_4: (u32, &[u8]) = (0x046C_F02B, &[0x0F, 0x84, 0xAD, 0x00, 0x00, 0x00]);
 /// `bool SeatWeaponAllowlist(CPed* ped, CVehicle* veh, u32 animSet, u32 layoutId)` (`0x14385A970`).
 /// Called by `DriveBy_HasSeatClips` (`0x141466FB6`) and `0x1436C9DDD`.
 const SEAT_ALLOWLIST_RVA: u32 = 0x0385_A970;
@@ -410,6 +420,47 @@ fn bytes_match(rva: u32, sig: &[u8]) -> bool {
     unsafe { core::slice::from_raw_parts(addr as *const u8, sig.len()) == sig }
 }
 
+/// Replaces `expected` bytes at `rva` with `0x90` NOPs (idempotent if already NOPed).
+fn nop_verified(rva: u32, expected: &[u8]) -> bool {
+    let addr = game_addr(rva);
+    if !readable_range(addr, expected.len()) {
+        return false;
+    }
+    // SAFETY: committed, readable, in range.
+    let cur = unsafe { core::slice::from_raw_parts(addr as *const u8, expected.len()) };
+    if cur.iter().all(|&b| b == 0x90) {
+        return true;
+    }
+    if cur != expected {
+        return false;
+    }
+    let Some(api) = win32::api() else {
+        return false;
+    };
+    let mut old_prot: u32 = 0;
+    // SAFETY: changing page protection on verified code bytes, writing NOPs, restoring & flushing I-cache.
+    unsafe {
+        if (api.virtual_protect)(
+            addr as *const c_void,
+            expected.len(),
+            win32::PAGE_EXECUTE_READWRITE,
+            &mut old_prot,
+        ) == 0
+        {
+            return false;
+        }
+        core::ptr::write_bytes(addr as *mut u8, 0x90, expected.len());
+        let mut _tmp: u32 = 0;
+        let _ = (api.virtual_protect)(addr as *const c_void, expected.len(), old_prot, &mut _tmp);
+        let _ = (api.flush_instruction_cache)(
+            (-1isize) as win32::Handle,
+            addr as *const c_void,
+            expected.len(),
+        );
+    }
+    true
+}
+
 /// Installs the detours once. Returns a line for the log.
 pub fn install() -> &'static str {
     if READY.load(Ordering::Acquire) {
@@ -583,6 +634,13 @@ pub fn install() -> &'static str {
         hooks::redirect_with_tail_jumps(hooks::game_base(), hooks::game_size(), &table_calls, &[])
     }
     .is_ok();
+    // Only NOP the 4 `test rcx, rcx; je abort` null-table guards AFTER all 4 `call 0x1451E0E80`
+    // sites are redirected to `table_driveby_hook` (which safely handles `layout_table == 0`).
+    let guards_ok = table_ok
+        && nop_verified(TABLE_NULL_GUARD_1.0, TABLE_NULL_GUARD_1.1)
+        && nop_verified(TABLE_NULL_GUARD_2.0, TABLE_NULL_GUARD_2.1)
+        && nop_verified(TABLE_NULL_GUARD_3.0, TABLE_NULL_GUARD_3.1)
+        && nop_verified(TABLE_NULL_GUARD_4.0, TABLE_NULL_GUARD_4.1);
     LAYOUT_MGR_OK.store(
         bytes_match(LAYOUT_LOOKUP_RVA, &LAYOUT_LOOKUP_SIG),
         Ordering::Release,
@@ -593,10 +651,10 @@ pub fn install() -> &'static str {
         driveby_ok,
         allowlist_ok,
         usable_gun_ok,
-        query_ok && can_use_ok && can_start_ok && move_ok && table_ok,
+        query_ok && can_use_ok && can_start_ok && move_ok && guards_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 10-hook native car+bike drive-by anim pipeline)"
+            "installed (full 10-hook + 4-guard native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -623,6 +681,43 @@ pub fn set_player_vehicle(veh: usize) {
 
 pub fn table_driveby_borrowed() -> u32 {
     TABLE_DRIVEBY_BORROWED.load(Ordering::Relaxed)
+}
+
+/// Compact diagnostic snapshot `(comp71_flags, mode_544, seat_layout_724, db_e4)` for the player
+/// ped, used for one-shot per-vehicle logging when diagnosing bike/seat edge cases.
+pub fn diag_snapshot(ped: usize) -> (u32, u32, u32, u32) {
+    if !is_canonical_user_ptr(ped) {
+        return (0, 0, 0, 0);
+    }
+    // SAFETY: `ped` is the live player ped; `COMP71_SIG` and `PED_DRIVEBY_COMP_RVA` verified.
+    unsafe {
+        let entity_id = rd::<u32>(ped + ENTITY_ID);
+        let comp71: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(COMP71_RVA));
+        let c = comp71(entity_id);
+        let (flags, mode, seat_hash) = if is_canonical_user_ptr(c) {
+            (
+                rd::<u32>(c + COMP71_FLAGS),
+                rd::<u32>(c + 0x544),
+                rd::<u32>(c + COMP71_SEAT_LAYOUT_HASH),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let get_db_comp: extern "C" fn(u32) -> usize =
+            core::mem::transmute(game_addr(PED_DRIVEBY_COMP_RVA));
+        let db_comp = get_db_comp(entity_id);
+        let db_e4 = if is_canonical_user_ptr(db_comp) {
+            let db = rd::<usize>(db_comp + 0x1EB0);
+            if is_canonical_user_ptr(db) {
+                rd::<u32>(db + 0xE4)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        (flags, mode, seat_hash, db_e4)
+    }
 }
 
 pub fn borrowed() -> u32 {
@@ -1038,9 +1133,15 @@ extern "C" fn seat_driveby_hook(ped: usize, layout_hash: u32, seat_info: usize) 
 extern "C" fn table_driveby_hook(layout_table: usize, veh: usize) -> usize {
     // SAFETY: `TABLE_DRIVEBY_RVA` (`0x1451E0E80`) is unmodified; only its 4 direct call sites
     // are redirected, so calling `game_addr(TABLE_DRIVEBY_RVA)` invokes the stock function.
-    let original: extern "C" fn(usize, usize) -> usize =
-        unsafe { core::mem::transmute(game_addr(TABLE_DRIVEBY_RVA)) };
-    let real = original(layout_table, veh);
+    // Guard against `layout_table == 0` (reached when our verified `je` null guards are NOPed on
+    // bikes whose `CSeatInfo + 0x28` is `NULL`).
+    let real = if is_canonical_user_ptr(layout_table) {
+        let original: extern "C" fn(usize, usize) -> usize =
+            unsafe { core::mem::transmute(game_addr(TABLE_DRIVEBY_RVA)) };
+        original(layout_table, veh)
+    } else {
+        0
+    };
 
     let enabled = ENABLED.load(Ordering::Relaxed);
     let pveh = PLAYER_VEH.load(Ordering::Relaxed);
