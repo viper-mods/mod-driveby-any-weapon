@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.3.3
+
+- **Native drive-by aiming, firing, recoil, and muzzle flash animations in cars AND motorcycles for all firearms (rifles, shotguns, SMGs, Uzis, machine guns, snipers, launchers):**
+  - Unblocked native RAGE9 drive-by animations for 2H firearms in vehicles (`BuildWeaponAnimQuery`
+    `0x142C7A710`, `InVehicle_CanUseWeapon` `0x141466850`, `CanStartDriveBy` `0x1417A0950`,
+    `Ped_HasUsableDriveByGun` `0x14158F000`, `SeatWeaponAllowlist` `0x14385A970`,
+    `DriveByMoveBuilder`/`2` `0x143608CA0`/`0x143606AC0`, `IsPedHoldingTwoHandedWeapon` `0x140C455C0`,
+    `DriveBy_CanUseClipSet` `0x141466E70`, `RequiresAimBeforeFire` `0x14089EB10`,
+    `UpdatePedVehWeaponFlag` `0x141A6F630`) — player-only, in-vehicle-only, zero shared `CWeaponInfo`
+    mutation (NPCs and on-foot animations stay 100% untouched).
+  - Full motorcycle (`vtype=7`) native drive-by support: bridged motorcycle vehicle drive-by
+    controls (`CTaskPlayerDriveBy::ChooseDriveByState` `0x144AC7B60`, `CanDoDriveBy` `0x144AC8A50`,
+    `IsPlayerFiringInVehicle` `0x14089F280`, `IsPlayerAimingInVehicle` `0x14089E730`,
+    `IsPlayerAimingInVehicleRaw` `0x14089F3F0`, `CanFireInner` `0x1446CF9F0`, and
+    `GetFireTriggerAxis` `0x14089ED30` for continuous full-auto Uzis/SMGs/machine guns).
+  - Confirmed end-to-end in-game on both cars and motorcycles (shotguns, Uzis, SMGs, rifles, and
+    machine guns aim one-handed off the handlebars and fire natively with full recoil and muzzle flash).
+
 ## v0.3.3-beta.14
 
 - **Fixed: Motorcycle (`vtype=7`) Uzis, SMGs, and machine guns firing single-shot like a pistol (`GetFireTriggerAxis` `0x14089ED30`):**
