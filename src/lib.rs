@@ -244,6 +244,42 @@ struct State {
     logged_seat_overrides: u32,
     /// Borrowed seat drive-by info count already logged (enables native bike animations).
     logged_driveby_borrowed: u32,
+    /// Seat weapon-allowlist overrides already logged.
+    logged_allowlist_overrides: u32,
+    /// `Ped_HasUsableDriveByGun` unblocks (non-0xD7 firearms) already logged.
+    logged_usable_gun_unblocked: u32,
+    /// `BuildWeaponAnimQuery` `[out+0x14]` pistol-key syncs already logged.
+    logged_query_keys_synced: u32,
+    /// `InVehicle_CanUseWeapon` 2H firearm unblocks already logged.
+    logged_can_use_unblocked: u32,
+    /// `CanStartDriveBy` seat/bike unblocks already logged.
+    logged_can_start_unblocked: u32,
+    /// `DriveByMoveBuilder` `*out_has_gun_anim = 1` overrides already logged.
+    logged_move_gun_anim_forced: u32,
+    /// `DriveByMoveBuilder2` (`0x143606AC0`) `*out_has_gun_anim = 1` overrides already logged.
+    logged_move2_gun_anim_forced: u32,
+    /// `UpdatePedVehWeaponFlag` (`0x141A6F630`) `PedComponent71 + 0x54F |= 1` restorations logged.
+    logged_onehand_flag_forced: u32,
+    /// `RequiresAimBeforeFire` (`0x14089EB10`) 2H firearm unblocks logged.
+    logged_aim_fire_unblocked: u32,
+    /// `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`) 2H->1H overrides logged.
+    logged_two_handed_overridden: u32,
+    /// `DriveBy_CanUseClipSet` (`0x141466E70`) unblocks logged.
+    logged_can_use_clipset_unblocked: u32,
+    /// `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`) `1 -> 2` transitions logged.
+    logged_choose_state_forced: u32,
+    /// `CTaskPlayerDriveBy::CanDoDriveBy` (`0x144AC8A50`) `0 -> 1` unblocks logged.
+    logged_can_do_driveby_unblocked: u32,
+    /// `IsPlayerFiringInVehicle` (`0x14089F280`) motorcycle fire-input bridges logged.
+    logged_firing_bridged: u32,
+    /// `IsPlayerAimingInVehicle` (`0x14089E730`) motorcycle aim-input bridges logged.
+    logged_aiming_bridged: u32,
+    /// `CanFireInner` (`0x1446CF9F0`) `0x1C5`/`0x1E0` -> `1` unblocks logged.
+    logged_can_fire_unblocked: u32,
+    /// `GetFireTriggerAxis` (`0x14089ED30`) full-auto trigger bridges (`0.0 -> 1.0`) logged.
+    logged_trigger_axis_bridged: u32,
+    /// Direct `sub_1451E0E80` clipset-streamer borrows already logged.
+    logged_table_driveby_borrowed: u32,
     menu_open: bool,
     catalog: Vec<WeaponModel>,
     open_groups: Vec<String>,
@@ -285,6 +321,24 @@ impl State {
             logged_borrowed: 0,
             logged_seat_overrides: 0,
             logged_driveby_borrowed: 0,
+            logged_allowlist_overrides: 0,
+            logged_usable_gun_unblocked: 0,
+            logged_query_keys_synced: 0,
+            logged_can_use_unblocked: 0,
+            logged_can_start_unblocked: 0,
+            logged_move_gun_anim_forced: 0,
+            logged_move2_gun_anim_forced: 0,
+            logged_onehand_flag_forced: 0,
+            logged_aim_fire_unblocked: 0,
+            logged_two_handed_overridden: 0,
+            logged_can_use_clipset_unblocked: 0,
+            logged_choose_state_forced: 0,
+            logged_can_do_driveby_unblocked: 0,
+            logged_firing_bridged: 0,
+            logged_aiming_bridged: 0,
+            logged_can_fire_unblocked: 0,
+            logged_trigger_axis_bridged: 0,
+            logged_table_driveby_borrowed: 0,
             menu_open: false,
             catalog: Vec::new(),
             open_groups: Vec::new(),
@@ -641,6 +695,8 @@ impl State {
         self.fire_hold_start_ms = 0;
         self.last_fallback_shot_ms = 0;
         self.last_native_seen_at_ms = 0;
+        hook::set_player_vehicle(0);
+        hook::set_player_driveby_input(false, false);
         hook::reset_seat_override();
     }
 
@@ -686,6 +742,7 @@ impl State {
 
         let now = sys::now_ms();
         let veh_addr = veh.entity().address();
+        hook::set_player_vehicle(veh_addr);
         if !self.was_in_vehicle || self.last_veh_addr != veh_addr {
             hook::reset_seat_override();
             self.was_in_vehicle = true;
@@ -751,6 +808,169 @@ impl State {
                 held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
             );
         }
+        let allow_ov = hook::allowlist_overrides();
+        if allow_ov > 0 && self.logged_allowlist_overrides == 0 {
+            self.logged_allowlist_overrides = allow_ov;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: seat weapon allowlist unblocked for {} (keeping vehicle's own MoVE drive-by clipset)",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let gun_unblocked = hook::usable_gun_unblocked();
+        if gun_unblocked > 0 && self.logged_usable_gun_unblocked == 0 {
+            self.logged_usable_gun_unblocked = gun_unblocked;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: Ped_HasUsableDriveByGun unblocked for {} (bypassed CWeaponInfo flag 0xD7 -> native TaskPlayerDriveBy)",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let q_synced = hook::query_keys_synced();
+        if q_synced > 0 && self.logged_query_keys_synced == 0 {
+            self.logged_query_keys_synced = q_synced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: BuildWeaponAnimQuery [out+0x14] synced to 1H pistol key for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let can_use = hook::can_use_unblocked();
+        if can_use > 0 && self.logged_can_use_unblocked == 0 {
+            self.logged_can_use_unblocked = can_use;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: InVehicle_CanUseWeapon unblocked for 2H firearm {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let can_start = hook::can_start_unblocked();
+        if can_start > 0 && self.logged_can_start_unblocked == 0 {
+            self.logged_can_start_unblocked = can_start;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: CanStartDriveBy unblocked for seat/bike with {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let move_forced = hook::move_gun_anim_forced();
+        if move_forced > 0 && self.logged_move_gun_anim_forced == 0 {
+            self.logged_move_gun_anim_forced = move_forced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: DriveByMoveBuilder forced 1H gun anim flag for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let move2_forced = hook::move2_gun_anim_forced();
+        if move2_forced > 0 && self.logged_move2_gun_anim_forced == 0 {
+            self.logged_move2_gun_anim_forced = move2_forced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: DriveByMoveBuilder2 (0x143606AC0) forced 1H gun anim flag for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let oh_forced = hook::onehand_flag_forced();
+        if oh_forced > 0 && self.logged_onehand_flag_forced == 0 {
+            self.logged_onehand_flag_forced = oh_forced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: UpdatePedVehWeaponFlag (0x141A6F630) restored 1H vehicle weapon flag for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let af_unblocked = hook::aim_fire_unblocked();
+        if af_unblocked > 0 && self.logged_aim_fire_unblocked == 0 {
+            self.logged_aim_fire_unblocked = af_unblocked;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: RequiresAimBeforeFire (0x14089EB10) unblocked 2H bike/vehicle aim+fire for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let th_over = hook::two_handed_overridden();
+        if th_over > 0 && self.logged_two_handed_overridden == 0 {
+            self.logged_two_handed_overridden = th_over;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: IsPedHoldingTwoHandedWeapon (0x140C455C0) overridden 2H->1H in vehicle for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let cuc_unblocked = hook::can_use_clipset_unblocked();
+        if cuc_unblocked > 0 && self.logged_can_use_clipset_unblocked == 0 {
+            self.logged_can_use_clipset_unblocked = cuc_unblocked;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: DriveBy_CanUseClipSet (0x141466E70) unblocked for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let cds_forced = hook::choose_state_forced();
+        if cds_forced > 0 && self.logged_choose_state_forced == 0 {
+            self.logged_choose_state_forced = cds_forced;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: ChooseDriveByState (0x144AC7B60) started CTaskVehicleGun (state 2) for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let cdd_unblocked = hook::can_do_driveby_unblocked();
+        if cdd_unblocked > 0 && self.logged_can_do_driveby_unblocked == 0 {
+            self.logged_can_do_driveby_unblocked = cdd_unblocked;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: CanDoDriveBy (0x144AC8A50) unblocked for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let fi_bridged = hook::firing_bridged();
+        if fi_bridged > 0 && self.logged_firing_bridged == 0 {
+            self.logged_firing_bridged = fi_bridged;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: IsPlayerFiringInVehicle (0x14089F280) bridged fire input for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let ai_bridged = hook::aiming_bridged();
+        if ai_bridged > 0 && self.logged_aiming_bridged == 0 {
+            self.logged_aiming_bridged = ai_bridged;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: IsPlayerAimingInVehicle (0x14089E730) bridged aim input for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let (cf_unb, _, cf_blk) = hook::can_fire_diag();
+        if cf_unb > 0 && self.logged_can_fire_unblocked == 0 {
+            self.logged_can_fire_unblocked = cf_unb;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: CanFireInner (0x1446CF9F0) unblocked {:#x}->1 for {}",
+                cf_blk,
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let ta_bridged = hook::trigger_axis_bridged();
+        if ta_bridged > 0 && self.logged_trigger_axis_bridged == 0 {
+            self.logged_trigger_axis_bridged = ta_bridged;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: GetFireTriggerAxis (0x14089ED30) bridged 0.0->1.0 full-auto trigger for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
+        let tbl_borrowed = hook::table_driveby_borrowed();
+        if tbl_borrowed > 0 && self.logged_table_driveby_borrowed == 0 {
+            self.logged_table_driveby_borrowed = tbl_borrowed;
+            self.ensure_catalog(g);
+            viper::log!(
+                "driveby-any-weapon v{MOD_VERSION}: direct sub_1451E0E80 clipset streamer borrowed verified layout for {}",
+                held.map(|w| self.label_for(w)).unwrap_or_else(|| String::from("the weapon"))
+            );
+        }
 
         // Track & pulse the reticle on the game's own native shots FIRST so fallback never double-fires.
         let fired = me.last_fired_ms().unwrap_or(0);
@@ -766,7 +986,11 @@ impl State {
         if let (Some(w), Some((true, catalog_idx))) = (held, held_meta) {
             let seat_override_active =
                 hook::is_seat_override_active(hook::last_seat_override_ms(), self.entered_veh_ms);
+            let aim_held = !self.menu_open
+                && (controls::pressed(g, CTRL_VEH_AIM)
+                    || (!driver && controls::pressed(g, CTRL_VEH_PASSENGER_AIM)));
             let fire_held = self.is_fire_held(g, driver, now, seat_override_active);
+            hook::set_player_driveby_input(aim_held, fire_held);
             let hold_elapsed = if self.fire_hold_start_ms != 0 {
                 now.saturating_sub(self.fire_hold_start_ms)
             } else {
@@ -834,13 +1058,53 @@ impl State {
                                         .find_model(w)
                                         .map(Self::group_of)
                                         .unwrap_or("Other");
+                                    let (veh_type, c71_flags, mode_544, seat_724, db_e4, p54f) =
+                                        hook::diag_snapshot(me.entity().address(), veh_addr);
+                                    let (us_c, oh_c, af_r, cuc_z, cds_c, oh_why, cdd_c) = hook::raw_diag_counts();
+                                    let (cf_u, cf_c, cf_b) = hook::can_fire_diag();
                                     viper::log!(
-                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms)",
+                                        "driveby-any-weapon v{MOD_VERSION}: seat/bike fallback fired {} (group={}, pellets={}, seat_override={}, cooldown={}ms, vtype={}, c71={:#x}, mode={}, seat724={:#x}, db_e4={:#x}, p54f={:#x}, brw={}, tbl_b={}, db_b={}, us={}/{}, cs={}, cu={}, m1={}, m2={}, oh={}/{} why={:#x}, af={}/{}, th={}, cuc={}/{}, cds={}/{}, cdd={}/{}, fi={}, ai={}/{}, a2={}, s2={}, cf={}/{} blk={:#x}, ta={})",
                                         self.label_for(w),
                                         grp,
                                         pellets,
                                         seat_override_active,
-                                        cooldown
+                                        cooldown,
+                                        veh_type,
+                                        c71_flags,
+                                        mode_544,
+                                        seat_724,
+                                        db_e4,
+                                        p54f,
+                                        hook::borrowed(),
+                                        hook::table_driveby_borrowed(),
+                                        hook::driveby_info_borrowed(),
+                                        hook::usable_gun_unblocked(),
+                                        us_c,
+                                        hook::can_start_unblocked(),
+                                        hook::can_use_unblocked(),
+                                        hook::move_gun_anim_forced(),
+                                        hook::move2_gun_anim_forced(),
+                                        hook::onehand_flag_forced(),
+                                        oh_c,
+                                        oh_why,
+                                        hook::aim_fire_unblocked(),
+                                        af_r,
+                                        hook::two_handed_overridden(),
+                                        hook::can_use_clipset_unblocked(),
+                                        cuc_z,
+                                        hook::choose_state_forced(),
+                                        cds_c,
+                                        hook::can_do_driveby_unblocked(),
+                                        cdd_c,
+                                        hook::firing_bridged(),
+                                        hook::aiming_bridged(),
+                                        hook::aiming_calls(),
+                                        hook::aiming_raw_bridged(),
+                                        hook::state2_enters(),
+                                        cf_u,
+                                        cf_c,
+                                        cf_b,
+                                        hook::trigger_axis_bridged()
                                     );
                                 }
                             }
@@ -851,6 +1115,7 @@ impl State {
         } else {
             self.fire_latched = false;
             self.fire_hold_start_ms = 0;
+            hook::set_player_driveby_input(false, false);
         }
         self.sync_reticle(g, self.show_reticle);
     }
@@ -1755,6 +2020,29 @@ mod tests {
         assert!(!hook::should_borrow_driveby_entry(
             true, true, std_hash, true, cached, false, true
         ));
+        // All three RAGE9 vehicle drive-by layout hashes (`0x1452DD750`) must match.
+        assert!(hook::is_vehicle_driveby_layout_hash(hook::LAYOUT_HASH_STANDARD_SEAT));
+        assert!(hook::is_vehicle_driveby_layout_hash(hook::LAYOUT_HASH_MODE2_SEAT));
+        assert!(hook::is_vehicle_driveby_layout_hash(hook::LAYOUT_HASH_MODE3_SEAT));
+        assert!(!hook::is_vehicle_driveby_layout_hash(0x57A0_02C8));
+        assert!(hook::should_borrow_driveby_entry(
+            true,
+            true,
+            hook::LAYOUT_HASH_MODE2_SEAT,
+            true,
+            cached,
+            false,
+            false
+        ));
+        assert!(hook::should_borrow_driveby_entry(
+            true,
+            true,
+            hook::LAYOUT_HASH_MODE3_SEAT,
+            true,
+            cached,
+            false,
+            false
+        ));
         // Wrong layout hash (including the old beta.3 typo 0x57A0_02C8) must never match.
         assert!(!hook::should_borrow_driveby_entry(
             true, true, 0x57A0_02C8, true, cached, true, false
@@ -1782,5 +2070,32 @@ mod tests {
         assert!(!hook::is_canonical_user_ptr(0x1_0001));
         assert!(!hook::is_canonical_user_ptr(0xFFFF_8000_0000_0000));
         assert!(hook::is_canonical_user_ptr(0x0000_7FF6_1234_5678));
+
+        // Seat weapon allowlist & Ped_HasUsableDriveByGun unblock gates: player-only, in-vehicle-only.
+        assert!(hook::should_override_allowlist(true, true, 0xDF1F_5308, true, 0));
+        assert!(!hook::should_override_allowlist(true, true, 0xDF1F_5308, true, 1));
+        assert!(!hook::should_override_allowlist(true, false, 0xDF1F_5308, true, 0));
+        assert!(!hook::should_override_allowlist(true, true, 0, true, 0));
+        assert!(!hook::should_override_allowlist(true, true, 0xDF1F_5308, false, 0));
+        assert!(!hook::should_override_allowlist(false, true, 0xDF1F_5308, true, 0));
+
+        assert!(hook::should_unblock_usable_gun(true, true, true, 0));
+        assert!(!hook::should_unblock_usable_gun(true, true, true, 1));
+        assert!(!hook::should_unblock_usable_gun(true, false, true, 0));
+        assert!(!hook::should_unblock_usable_gun(true, true, false, 0));
+        assert!(!hook::should_unblock_usable_gun(false, true, true, 0));
+
+        // BuildWeaponAnimQuery [out+0x14] sync & DriveByMoveBuilder 1H gun-anim flag gates.
+        assert!(hook::should_sync_query_anim_key(true, true, true, 0x1234_5678));
+        assert!(!hook::should_sync_query_anim_key(true, true, true, 0xDF1F_5308));
+        assert!(!hook::should_sync_query_anim_key(true, true, false, 0x1234_5678));
+        assert!(!hook::should_sync_query_anim_key(true, false, true, 0x1234_5678));
+        assert!(!hook::should_sync_query_anim_key(false, true, true, 0x1234_5678));
+
+        assert!(hook::should_force_move_gun_anim(true, 1, true, 0));
+        assert!(!hook::should_force_move_gun_anim(true, 1, true, 1));
+        assert!(!hook::should_force_move_gun_anim(true, 0, true, 0));
+        assert!(!hook::should_force_move_gun_anim(true, 1, false, 0));
+        assert!(!hook::should_force_move_gun_anim(false, 1, true, 0));
     }
 }

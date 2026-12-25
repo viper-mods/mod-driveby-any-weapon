@@ -1,5 +1,268 @@
 # Changelog
 
+## v0.3.3
+
+- **Native drive-by aiming, firing, recoil, and muzzle flash animations in cars AND motorcycles for all firearms (rifles, shotguns, SMGs, Uzis, machine guns, snipers, launchers):**
+  - Unblocked native RAGE9 drive-by animations for 2H firearms in vehicles (`BuildWeaponAnimQuery`
+    `0x142C7A710`, `InVehicle_CanUseWeapon` `0x141466850`, `CanStartDriveBy` `0x1417A0950`,
+    `Ped_HasUsableDriveByGun` `0x14158F000`, `SeatWeaponAllowlist` `0x14385A970`,
+    `DriveByMoveBuilder`/`2` `0x143608CA0`/`0x143606AC0`, `IsPedHoldingTwoHandedWeapon` `0x140C455C0`,
+    `DriveBy_CanUseClipSet` `0x141466E70`, `RequiresAimBeforeFire` `0x14089EB10`,
+    `UpdatePedVehWeaponFlag` `0x141A6F630`) — player-only, in-vehicle-only, zero shared `CWeaponInfo`
+    mutation (NPCs and on-foot animations stay 100% untouched).
+  - Full motorcycle (`vtype=7`) native drive-by support: bridged motorcycle vehicle drive-by
+    controls (`CTaskPlayerDriveBy::ChooseDriveByState` `0x144AC7B60`, `CanDoDriveBy` `0x144AC8A50`,
+    `IsPlayerFiringInVehicle` `0x14089F280`, `IsPlayerAimingInVehicle` `0x14089E730`,
+    `IsPlayerAimingInVehicleRaw` `0x14089F3F0`, `CanFireInner` `0x1446CF9F0`, and
+    `GetFireTriggerAxis` `0x14089ED30` for continuous full-auto Uzis/SMGs/machine guns).
+  - Confirmed end-to-end in-game on both cars and motorcycles (shotguns, Uzis, SMGs, rifles, and
+    machine guns aim one-handed off the handlebars and fire natively with full recoil and muzzle flash).
+
+## v0.3.3-beta.14
+
+- **Fixed: Motorcycle (`vtype=7`) Uzis, SMGs, and machine guns firing single-shot like a pistol (`GetFireTriggerAxis` `0x14089ED30`):**
+  - `v0.3.3-beta.13` confirmed native motorcycle firing & recoil worked for shotguns (`a2=126`,
+    `ai=0/1947`, `s2=1`), while full-auto weapons (Uzis, SMGs, machine guns) still fired
+    single-shot like a semi-auto pistol.
+  - Disassembly of the 5 callers of `GetFireTriggerAxis` (`0x14089ED30`) revealed that the weapon's
+    own continuous-trigger controller (`0x142C81146`) and trigger-pressure query (`0x142C7D4B3`)
+    call `GetFireTriggerAxis` directly (bypassing `IsPlayerFiringInVehicle` `0x14089F280`). On
+    motorcycles (`vtype=7`), `GetFireTriggerAxis` reads `GetVehFireControl(7)` (`0xA3`) and returns
+    `0.0`, causing full-auto weapons to see the trigger as released after every shot.
+  - Added a player-only, in-vehicle-only detour on `GetFireTriggerAxis` (`0x14089ED30`, 16-byte
+    verified prologue, zero RIP-relative bytes) returning `1.0` while `PLAYER_FIRE_INPUT` is held.
+
+## v0.3.3-beta.13
+
+- **Fixed: Motorcycle (`vtype=7`) native firing + gun recoil animation (`IsPlayerAimingInVehicleRaw` `0x14089F3F0` & `CanFireInner` `0x1446CF9F0`):**
+  - `v0.3.3-beta.12` achieved the motorcycle aiming breakthrough: `s2=1`, `cds=0/336`, `cdd=0/58`,
+    `ai=80/1563`, `fi=32` — the rider lifted their right arm off the handlebars and aimed the gun
+    one-handed, yet `CTaskAimGunVehicleDriveBy` did not enter `State_3_Fire` (so fallback spawned
+    bullets without native gun recoil/muzzle flash).
+  - Disassembly revealed two remaining gates on motorcycles:
+    1. `CPlayerPedTargeting::Update` (`0x14089E410` -> `0x14089E41E`) calls `IsPlayerAimingInVehicleRaw`
+       (`0x14089F3F0`) directly (bypassing `IsPlayerAimingInVehicle` `0x14089E730`), leaving
+       `[aim_ctrl + 0xCB3] & 2` and `[aim_ctrl + 0xCB2] & 0x10` cleared on `vtype=7`.
+    2. `CTaskAimGunVehicleDriveBy::CanFireInner` (`0x1446CF9F0`) gates `State_2_Aim -> State_3_Fire`
+       and blocks with `0x1E0` (`0x140D1C240` inline 2H check at `0x140D1C2B0`) or `0x1C5` (seat flag
+       `+0x35 & 0x10`).
+  - Added player-only, in-vehicle-only detours on `IsPlayerAimingInVehicleRaw` (`0x14089F3F0`,
+    14-byte verified prologue) and `CanFireInner` (`0x1446CF9F0`, 15-byte verified prologue,
+    unblocking `0x1C5`/`0x1E0 -> 1` while preserving `0x1DF` out-of-ammo).
+
+## v0.3.3-beta.12
+
+- **Fixed: Motorcycle (`vtype=7`) `IsPlayerAimingInVehicle` (`0x14089E730`) reading wrong aim control (`[control + 0x2CD8]` vs car `[control + 0x2EEC]`):**
+  - `v0.3.3-beta.11` telemetry confirmed a major breakthrough: `ChooseDriveByState` transitioned
+    `1 -> 2` (`cds=178/515`), `CanDoDriveBy` passed natively all 203 times (`cdd=0/203`), and
+    `IsPlayerFiringInVehicle` bridged fire input (`fi=24`).
+  - Disassembly of `IsPlayerAimingInVehicle` (`0x14089E730` -> `0x14089F3F0` -> `GetVehAimControl`
+    `0x140D2F570`, jump table `0x14674C3F4`) revealed that just like `GetVehFireControl`,
+    motorcycles (`vtype=7`) read `[control + 0x2CD8]` instead of car `[control + 0x2EEC]`. As a
+    result, all 45 callers — including `CTaskAimGunVehicleDriveBy::WantsToAim` (`0x14178FFF0` ->
+    `0x14179007A`) and `UpdatePedVehWeaponFlag` (`0x141A6F768`, `0x141A6F89D`) — received `0`,
+    causing `CTaskAimGunVehicleDriveBy` (`0x1446D1750`) to immediately exit to Outro (`State 1`).
+  - Added a player-only, in-vehicle-only detour on `IsPlayerAimingInVehicle` (`0x14089E730`,
+    16-byte verified prologue, zero RIP-relative bytes) bridging `PLAYER_AIM_INPUT || PLAYER_FIRE_INPUT`,
+    plus a read-only `s2` telemetry counter on `CTaskPlayerDriveBy::State_2_OnEnter` (`0x144ACB540`,
+    18-byte verified prologue).
+
+## v0.3.3-beta.11
+
+- **Fixed: Motorcycle (`vtype=7`) drive-by fire input mismatch (`0x14089F1C0(7) = 0xA3` vs car `0x128`) causing `IsPlayerFiringInVehicle` (`0x14089F280`) & `ChooseDriveByState` (`0x144AC7B60`) to see `0` while firing:**
+  - `v0.3.3-beta.10` telemetry (`cds=0/133, cdd=0/0, oh=0/100 why=0x11`) proved that `ChooseDriveByState`
+    (`0x144AC7B60`) ran 133 times on the motorcycle yet NEVER reached `CanDoDriveBy` (`cdd=0/0`),
+    and `why=0x11` (`0x10`) proved both `IsPlayerAimingInVehicle` (`0x14089E730`) and
+    `IsPlayerFiringInVehicle` (`0x14089F280`) returned `0` even while the player held Fire.
+  - Disassembly of `GetVehFireControl` (`0x14089F1C0`, table at `0x14619597C`) showed cars (`vtype=0`)
+    read control `0x128` (`INPUT_VEH_ATTACK`) whereas motorcycles (`vtype=7`) read control `0xA3`.
+  - Added a player-only, in-vehicle-only detour on `IsPlayerFiringInVehicle` (`0x14089F280`, 14-byte
+    verified prologue, zero RIP-relative bytes) and bridged the player's live in-vehicle firearm
+    aim/fire input into `IsPlayerFiringInVehicle` (20 callers including `CTaskAimGunVehicleDriveBy::WantsToFire`
+    `0x14179014B`), `ChooseDriveByState` (`0x144AC7B60`, transitioning `1 -> 2` -> `CTaskVehicleGun`),
+    and `UpdatePedVehWeaponFlag` (`0x141A6F630`).
+
+## v0.3.3-beta.10
+
+- **Fixed: Hooked the actual vehicle `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`) & `CanDoDriveBy` (`0x144AC8A50`) instead of the mount-only (`+0x8E8`) task:**
+  - `v0.3.3-beta.9` telemetry (`cds=0/0, cuc=0/0, oh=0/45 why=0x1`) immediately revealed that
+    `0x1447008C0` / `0x144706CB0` is the **mount (`+0x8E8`)** drive-by task, NOT the vehicle
+    (`+0x898`) drive-by task.
+  - Traced the vehicle `+0x898` `CTaskVehicleGun` creator (`0x144ACB540`) -> `CTaskPlayerDriveBy::UpdateFSM`
+    (`0x145F34810`) -> `State_1_Idle_OnUpdate` (`0x144ACAD60`) -> **`ChooseDriveByState` (`0x144AC7B60`)**
+    -> **`CanDoDriveBy` (`0x144AC8A50`)** (which returns `1` -> State `2` `CTaskVehicleGun`, taking
+    the right hand off the motorcycle handlebars to aim/fire).
+  - Replaced the mount hook with player-only, in-vehicle-only detours on:
+    1. `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144AC7B60`, 16-byte verified prologue): forces
+       `1 -> 2` (`State_DriveBy` -> `CTaskVehicleGun`) when aiming/firing a firearm in a vehicle.
+    2. `CTaskPlayerDriveBy::CanDoDriveBy` (`0x144AC8A50`, 15-byte verified prologue): unblocks
+       `0 -> 1` for player firearms in vehicles (bypassing `[wmgr+0x88] != [wmgr+0x90]` / driver gates).
+
+## v0.3.3-beta.9
+
+- **Fixed: `CTaskPlayerDriveBy::ChooseDriveByState` (`0x144706CB0`) & `DriveBy_CanUseClipSet` (`0x141466E70`) keeping motorcycle riders stuck in State 1 (both hands on handlebars):**
+  - Live `v0.3.3-beta.8` telemetry on a motorcycle (`vtype=7`, `us=0/0`, `oh=0/45`, `af=0/0`, `th=92`)
+    proved that `CTaskVehicleGun` (`0x14179F3F0`) never started on bikes (`th=92` came from the camera
+    helper `0x140BA4260`), leaving `CTaskPlayerDriveBy` (`0x1447008C0`) stuck in State 1 (idle / hands
+    on handlebars).
+  - Traced `CTaskVehicleGun` ctor (`0x141098690`) -> `CTaskPlayerDriveBy::State_1_OnUpdate`
+    (`0x144701820`) -> `ChooseDriveByState` (`0x144706CB0`) -> `DriveBy_CanUseClipSet` (`0x141466E70`),
+    which both Gate 4 (`0x142E61AA0`) and Gate 5 (`0x144707120`) call before transitioning to State 2
+    (`CTaskVehicleGun`).
+  - Added two player-only, in-vehicle-only detours (verified prologues, zero RIP-relative bytes):
+    1. `DriveBy_CanUseClipSet` (`0x141466E70`, 17-byte prologue): unblocks 2H firearms that pass
+       `DriveBy_HasSeatClips`.
+    2. `ChooseDriveByState` (`0x144706CB0`, 16-byte prologue): when the local player is in a vehicle
+       holding a firearm and actively aiming/firing yet `ChooseDriveByState` returns `-1`, returns `2`
+       (`State_DriveBy` -> starts `CTaskVehicleGun` so the right hand comes off the handlebars).
+  - Also updated `UpdatePedVehWeaponFlag` (`0x141A6F630`) hook to fall back from `[wmgr + 0x90]` to
+    `[wmgr + 0x88]` (matching `0x144707180`) and added `why`, `cuc`, and `cds` diagnostic counters.
+
+## v0.3.3-beta.8
+
+- **Fixed: `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`) flagging 2H firearms inside `TaskPlayerDriveBy` & `TaskAimGunVehicleDriveBy`:**
+  - Disassembly of all `cmp word ptr [WeaponAnimInfo + 0x118], 0` 2H-weapon checks revealed
+    `IsPedHoldingTwoHandedWeapon` (`0x140C455C0`), which returns `1` whenever `([+0x1C] & ~1) == 2`.
+    It is called directly by `TaskPlayerDriveBy` (`0x1417A0360`), `TaskAimGunVehicleDriveBy`
+    (`0x1446CDF04`), `0x140BA4355` (returns `0` immediately when 2H), and `0x14473D273`.
+  - Added a player-only, in-vehicle-only detour on `0x140C455C0` (18-byte verified prologue,
+    zero RIP-relative bytes, tagged `CPed*` masked with `& !0xF`) that overrides `1 -> 0` so all
+    drive-by tasks treat 2H firearms identically to 1H pistols while seated/riding.
+  - Added raw invocation counters (`us=unblocked/calls`, `oh=forced/calls`, `af=unblocked/raw_ones`,
+    `th=two_handed_overridden`) to the one-shot fallback diagnostic line.
+
+## v0.3.3-beta.7
+
+- **Fixed: `RequiresAimBeforeFire` (`0x14089EB10`) suppressing both `IsPlayerAimingInVehicle` (`0x14089E730`) and `IsPlayerFiringInVehicle` (`0x14089F280`) for 2H firearms on motorcycles (`vtype=7`):**
+  - Live `v0.3.3-beta.6` telemetry from a motorcycle (`vtype=7`, `c71=0x20`, `mode=1`,
+    `seat724=0xf5e3e048`, `db_e4=0x74d02303`, `seat_override=false`, `brw=452`, `cu=10`,
+    `m1=1`, `m2=8`) revealed `oh=0` and `p54f=0x0` even while holding fire — proving that
+    both `IsPlayerAimingInVehicle` (`0x14089E730`, 45 callers) and `IsPlayerFiringInVehicle`
+    (`0x14089F280`, 20 callers) were returning `0` on bikes.
+  - Disassembly of `0x14089E920`, `0x14089F280`, and `0x14089EB10` showed that `0x14089EB10`
+    checks `[CWeaponInfo + 0x351] & 0x20` and `[CWeaponInfo + 0x362] & 0x20` (`0x14089EB33..0x14089EB45`)
+    and returns `1` for 2H firearms before checking the player's drive-by control mode
+    (`0x1404E2710`). On bikes (`0x14089EFC0 == 1`), that immediately forces both
+    `IsPlayerAimingInVehicle` and `IsPlayerFiringInVehicle` to return `0`, keeping both hands
+    on the handlebars and preventing native drive-by shots.
+  - Added a player-only, in-vehicle-only detour on `0x14089EB10` (16-byte verified prologue,
+    zero RIP-relative bytes, zero `CWeaponInfo` mutation) that overrides `1 -> 0` for 2H firearms
+    carrying `+0x351 & 0x20` or `+0x362 & 0x20`, restoring native aim/fire input on bikes.
+
+## v0.3.3-beta.6
+
+- **Fixed: missing twin MoVE builder (`0x143606AC0`) & 2H vehicle-weapon hand-flag (`0x141A6F630`) blocking bike drive-by animations:**
+  - Disassembly of all 12 callers of `WeaponAnim_LookupSet` (`0x1409C9560`) and all `CWeaponInfo + 0x351`
+    hand-pose checks revealed two unhooked RAGE9 gates that still treated rifles/shotguns as 2H on bikes:
+    1. **`DriveByMoveBuilder2` (`0x143606AC0`)** — the exact twin of `DriveByMoveBuilder` (`0x143608CA0`,
+       which fixed cars in `beta.2`), called from 3 clipset/MoVE resolution sites (`0x1436069E5`,
+       `0x14360835D`, `0x143608E66`). It checks the same `CWeaponInfo` bits (`+0x351 & 0x80`,
+       `+0x348 & 0x10`, `+0x34C & 0x20`) at `0x143606B8E..0x143606BB5` and leaves `*outHasGunAnim = 0`
+       for 2H weapons, preventing its callers (`0x143608387`, `0x143608E73`) from clearing the extra
+       query tag `[outQuery + 0x10]` to match 1H pistols.
+    2. **`UpdatePedVehWeaponFlag` (`0x141A6F630`)** — called every tick by `TaskPlayerInVehicle`
+       (`0x141A6F5F1`), `TaskAimGunVehicleDriveBy` (`0x1446C0EAB`, `0x1446C101B`), and
+       `TaskInVehicleSeat` (`0x14158E450`, `0x14158EF86`). For 1H weapons, it sets
+       `PedComponent71 + 0x54F |= 1` when aiming/firing; for 2H weapons, it aborts early at
+       `0x141A6F7B6` (`cmp eax, 2`) without setting the flag.
+  - Added player-only, in-vehicle-only detours on both `0x143606AC0` and `0x141A6F630` (17-byte
+    verified prologues, zero RIP-relative bytes, zero `CWeaponInfo` mutation; cars, NPCs, and
+    on-foot behavior stay 100% untouched).
+  - Expanded one-shot fallback diagnostic logging with `vtype` (`CVehicle::m_vehicleType` `+0xFA`),
+    `p54f`, and all hook counters for immediate root-cause visibility if any bike edge case remains.
+
+## v0.3.3-beta.5
+
+- **Fixed: motorcycles / bikes with `CSeatInfo + 0x28 == NULL` skipping `table_driveby_hook` (`0x1451E0E80`):**
+  - Disassembly of all 4 direct `call 0x1451E0E80` sites (`0x1417A08ED`, `0x14360A691`,
+    `0x14360A991`, `0x1446CF034`) revealed that every single one guarded the call with
+    `mov rcx, [rax + 0x28]; test rcx, rcx; je abort` (`0x1417A08E8`, `0x14360A688`, `0x14360A988`,
+    `0x1446CF02B`). On motorcycles where `CSeatInfo + 0x28` (`seatInfo->driveByLayoutTable`) is
+    `NULL`, all 4 sites jumped straight to `abort` without ever reaching `table_driveby_hook`,
+    so the drive-by MoVE clipset was never streamed or loaded and both hands stayed glued to the
+    handlebars.
+  - Added byte-verified NOP patching of those 4 `je` guards (only after all 4 `call 0x1451E0E80`
+    sites are redirected to `table_driveby_hook`) and guarded `table_driveby_hook` against
+    `layout_table == 0` so NPCs/non-player vehicles return `0` (taking the identical `test rax, rax;
+    je abort` path right after the call) while the player's bike receives the verified
+    `DriveBySeatEntry*` and streams/plays the drive-by animation.
+  - Added compact one-shot per-vehicle bike/seat diagnostic logging (`comp71_flags`, `mode_544`,
+    `seat_724`, `db_e4`, `tbl_borrowed`, `seat_override`) for instant telemetry if any further
+    bike edge case remains.
+
+## v0.3.3-beta.4
+
+- **Fixed: motorcycles / bikes keeping both hands glued to the handlebars (bypassed `GetSeatDriveByEntry`):**
+  - Disassembly of `0x1451E0E80` (`CVehicleDriveByLayout::LookupSeatEntry`) revealed 4 direct
+    call sites that bypassed our `GetSeatDriveByEntry` (`0x1451E0D00`) hook completely:
+    - `0x1446CF034`: `TaskPlayerDriveBy` drive-by clipset streamer (`0x1446CEEF0` -> `0x143677C10`)
+    - `0x14360A691` & `0x14360A991`: MoVE drive-by animation clipset loaders
+    - `0x1417A08ED`: pre-drive-by seat capability check (right above `CanStartDriveBy`)
+  - On cars, those 4 direct callers succeeded natively via the car's own layout table; on bikes
+    whose layout table returned `NULL` or a driver-disabled entry, all 4 callers aborted before
+    streaming or starting the drive-by MoVE clipset, leaving both hands locked on the handlebars.
+  - Redirected all 4 direct `call 0x1451E0E80` sites via `viper_rt::hooks::redirect_with_tail_jumps`
+    to an O(1) player-vehicle-scoped hook (`table_driveby_hook`, keyed on `PLAYER_VEH`) that lends
+    the verified `DriveBySeatEntry*` whenever the player's bike/seat entry is missing, driver-disabled,
+    or borrowed. Cars, NPCs, and on-foot behavior remain 100% untouched.
+
+## v0.3.3-beta.3
+
+- **Fixed: native aiming & shooting animations on motorcycles / bikes (cars already working in `beta.2`):**
+  - Expanded `seat_driveby_hook` (`0x1451E0D00`) from only `0x579F_FAC8` to all three RAGE9
+    vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`):
+    `0x579F_FAC8` (standard), `0x9B59_E553` (mode 2), and `0x77F4_B616` (mode 3).
+  - Fixed `is_valid_driver_driveby_info` to accept either primary (`+0x10`) OR alternate (`+0x14`)
+    MoVE clipset hashes (matching `GetDriveByClipSet` `0x140323F60`), preventing bikes/open seats
+    using `+0x14` from being misclassified as invalid and overwritten with a car entry.
+  - Fixed `scan_metadata_driveby_entries` stopping at `visited >= 64` (which previously only
+    scanned car layouts and exited before ever reaching motorcycle/bike `CVehicleDriveByInfo`
+    entries in `CVehicleMetadataMgr`): raised the one-shot scan cap to 1024 entries and also
+    included `table + 0x30` (`0x9B59_E553`) and `table + 0x38` (`0x77F4_B616`) slots.
+  - Keyed the 8-slot lock-free layout cache by `(seat_layout_hash, layout_hash)` and prevented
+    `seat_driveby_hook` from prematurely lending a car entry to a bike before its one-shot
+    verified bike scan completes.
+
+## v0.3.3-beta.2
+
+- **Full 1-handed drive-by animation pipeline for 2H weapons & bikes (disassembly-verified):**
+  - Added a detour on `BuildWeaponAnimQuery` (`0x142C7A710`, 16-byte prologue): previously,
+    `0x142C7A799` read `weaponAnimInfo + 0x20` directly and wrote the raw rifle/shotgun key into
+    `[out + 0x14]` while `[out + 0x0C]` held the borrowed pistol anim set. Now, whenever
+    `lookup_hook` lends `PISTOL_ANIM_KEY` (`0xDF1F5308`) for the local player in a vehicle,
+    `[out + 0x14]` is also rewritten to `PISTOL_ANIM_KEY` so the 1H pistol aim/fire/recoil clips
+    resolve consistently.
+  - Added a detour on `DriveByMoveBuilder` (`0x143608CA0`, 16-byte prologue): whenever
+    `lookup_hook` lends `PISTOL_ANIM_KEY` during MoVE clipset construction, forces
+    `*out_has_gun_anim = 1` if 2H `CWeaponInfo` bits (`+0x348/+0x34C/+0x351`) suppressed it,
+    without mutating shared `CWeaponInfo` structs.
+  - Added detours on `InVehicle_CanUseWeapon` (`0x141466850`, 19-byte prologue, bypassing 2H flags
+    `0x71`/`0x55` for firearms that pass `DriveBy_HasSeatClips`) and `CanStartDriveBy`
+    (`0x1417A0950`, 16-byte prologue, unblocking bike/seat flag `0x2B` when `Ped_HasUsableDriveByGun`
+    holds) so `TaskPlayerInVehicle` enters native `TaskPlayerDriveBy` (191) ->
+    `TaskAimGunVehicleDriveBy` (18) instead of dropping to un-animated fallback bullets.
+  - All hot paths remain O(1) zero-syscall; NPCs and on-foot animations remain 100% untouched.
+
+## v0.3.3-beta.1
+
+- **Native aiming, leaning, firing, recoil & muzzle-flash animations for all weapons in cars & bikes:**
+  - Added a detour on `Ped_HasUsableDriveByGun` (`0x14158F000`, verified 20-byte prologue) that
+    bypasses ONLY `CWeaponInfo::HasFlag(0xD7)` (`CanBeUsedInDriveby`, `0x14158F180`) for the local
+    player in a vehicle without mutating shared `CWeaponInfo` structs, while preserving every
+    subsequent `DriveBy_HasSeatClips` and ped-state check. This lets `TaskPlayerInVehicle`
+    (`0x141a700d8`) transition natively into State 9 (`TaskPlayerDriveBy` -> `TaskAimGunVehicleDriveBy`)
+    for rifles, shotguns, snipers, machine guns, and heavy weapons instead of falling through to
+    un-animated fallback bullets.
+  - Added a detour on `SeatWeaponAllowlist` (`sub_14385A970`, verified 19-byte prologue) for the
+    local player in a vehicle so each vehicle's own `CVehicleDriveByInfo` and MoVE clipset
+    (`veh@driveby@bike@...` on bikes, `veh@driveby@std@...` on cars) can pass straight through to
+    the clip database (`0xCDF20891`).
+  - Replaced the single global `CACHED_DRIVEBY_ENTRY` with a per-seat-layout-hash (`PedComponent71 + 0x724`)
+    verified cache so cars and bikes never poison each other's drive-by layout cache (fixing the bug
+    where entering a car first prevented bikes from finding a verified bike drive-by entry).
+  - All hot paths remain O(1) with zero `VirtualQueryEx` syscalls and zero FPS impact; NPCs and
+    on-foot animations remain completely untouched.
+
 ## v0.3.2
 
 - **Promoted `v0.3.2-beta.1` through `v0.3.2-beta.5` to Stable:**
