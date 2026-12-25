@@ -273,6 +273,18 @@ const CAN_FIRE_INNER_RVA: u32 = 0x046C_F9F0;
 const CAN_FIRE_INNER_PROLOGUE: [u8; 15] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF,
 ];
+/// `GetFireTriggerAxis(AimCtrl*) -> f32` (`0x14089ED30`, game 1.0.2.1):
+/// called by 5 sites including the weapon's continuous full-auto trigger controller (`0x142C81146`),
+/// weapon trigger pressure query (`0x142C7D4B3`), `IsTriggerHalfPressed` (`0x14089EA9E`), and
+/// `IsPlayerFiringInVehicle` (`0x14089F299`). On motorcycles (`vtype=7`), reads `GetVehFireControl(7)`
+/// (`0xA3`) and returns `0.0`, causing full-auto Uzis/SMGs/MGs to release the trigger after each
+/// shot and fire single-shot like a semi-auto pistol.
+/// Clean 16-byte prologue with zero RIP-relative bytes (`0x14089ED30..0x14089ED40`).
+const FIRE_TRIGGER_AXIS_RVA: u32 = 0x0089_ED30;
+const FIRE_TRIGGER_AXIS_PROLOGUE: [u8; 16] = [
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40, 0xC5, 0xF8, 0x29, 0x74, 0x24,
+    0x30,
+];
 /// Vehicle drive-by layout hashes verified in `IsVehicleDriveByLayout` (`0x1452DD750`),
 /// `GetSeatDriveByEntry` (`0x1451E0D00`), and `GetSeatDriveByLayoutHash` (`0x1450E18B0`):
 /// - `0x579F_FAC8` (`1470102216`): standard seated vehicle drive-by
@@ -356,6 +368,7 @@ static ORIGINAL_IS_PLAYER_AIMING: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_STATE2_ENTER: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_AIMING_RAW: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CAN_FIRE_INNER: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_FIRE_TRIGGER_AXIS: AtomicUsize = AtomicUsize::new(0);
 static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_VEH: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -411,6 +424,8 @@ static AIMING_RAW_BRIDGED: AtomicU32 = AtomicU32::new(0);
 static CAN_FIRE_CALLS: AtomicU32 = AtomicU32::new(0);
 static CAN_FIRE_UNBLOCKED: AtomicU32 = AtomicU32::new(0);
 static CAN_FIRE_LAST_BLOCK: AtomicU32 = AtomicU32::new(0);
+/// `GetFireTriggerAxis` (`0x14089ED30`) calls bridged (`0.0 -> 1.0`) for full-auto bike weapons.
+static TRIGGER_AXIS_BRIDGED: AtomicU32 = AtomicU32::new(0);
 /// Raw call counters for player-in-vehicle diagnostics (`Ped_HasUsableDriveByGun`, `UpdatePedVehWeaponFlag`, `RequiresAimBeforeFire==1`).
 static USABLE_GUN_CALLS: AtomicU32 = AtomicU32::new(0);
 static VEH_WFLAG_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -965,6 +980,21 @@ pub fn install() -> &'static str {
             },
             Ok(Some(_))
         );
+    // SAFETY: FIRE_TRIGGER_AXIS_PROLOGUE is 16 bytes with no RIP-relative instructions; same ABI.
+    let trigger_axis_ok = bytes_match(FIRE_TRIGGER_AXIS_RVA, &FIRE_TRIGGER_AXIS_PROLOGUE)
+        && matches!(
+            unsafe {
+                hooks::detour_prologue(
+                    hooks::game_base(),
+                    hooks::game_size(),
+                    FIRE_TRIGGER_AXIS_RVA,
+                    &FIRE_TRIGGER_AXIS_PROLOGUE,
+                    fire_trigger_axis_hook as *const c_void,
+                    Some(&ORIGINAL_FIRE_TRIGGER_AXIS),
+                )
+            },
+            Ok(Some(_))
+        );
     // SAFETY: all 4 call sites verified to be `E8 rel32` targeting `0x1451E0E80` with
     // `(rcx = layoutTable, rdx = CVehicle*) -> DriveBySeatEntry*`.
     let table_calls = [
@@ -1026,10 +1056,11 @@ pub fn install() -> &'static str {
             && state2_ok
             && aiming_raw_ok
             && can_fire_ok
+            && trigger_axis_ok
             && guards_ok,
     ) {
         (Ok(Some(_)), true, true, true, true) => {
-            "installed (full 22-hook + 4-guard native car+bike drive-by anim pipeline)"
+            "installed (full 23-hook + 4-guard native car+bike drive-by anim pipeline)"
         }
         (Ok(Some(_)), true, true, true, false) => {
             "installed (lookup + seat-clips + seat-driveby + allowlist + usable-gun)"
@@ -1201,6 +1232,10 @@ pub fn can_fire_diag() -> (u32, u32, u32) {
         CAN_FIRE_CALLS.load(Ordering::Relaxed),
         CAN_FIRE_LAST_BLOCK.load(Ordering::Relaxed),
     )
+}
+
+pub fn trigger_axis_bridged() -> u32 {
+    TRIGGER_AXIS_BRIDGED.load(Ordering::Relaxed)
 }
 
 pub fn raw_diag_counts() -> (u32, u32, u32, u32, u32, u32, u32) {
@@ -2353,6 +2388,33 @@ extern "C" fn can_fire_inner_hook(task: usize, ped: usize) -> u32 {
     if (real == 0x1C5 || real == 0x1E0) && in_vehicle(ped) {
         CAN_FIRE_UNBLOCKED.fetch_add(1, Ordering::Relaxed);
         return 1;
+    }
+    real
+}
+
+/// Detour on `GetFireTriggerAxis` (`0x14089ED30`): returns `1.0` when the local player is holding
+/// their in-vehicle firearm fire trigger on a motorcycle (`vtype=7`), fixing continuous full-auto
+/// trigger hold in `0x142C81146` (and `0x142C7D4B3`, `0x14089EA9E`, `0x14089F299`) so Uzis, SMGs,
+/// and machine guns fire full-auto instead of single-shot like a pistol.
+extern "C" fn fire_trigger_axis_hook(aim_ctrl: usize) -> f32 {
+    // SAFETY: ORIGINAL_FIRE_TRIGGER_AXIS is published before the entry is patched.
+    let original: extern "C" fn(usize) -> f32 =
+        unsafe { core::mem::transmute(ORIGINAL_FIRE_TRIGGER_AXIS.load(Ordering::Relaxed)) };
+    let real = original(aim_ctrl);
+    if real >= 0.5 {
+        return real;
+    }
+    if !ENABLED.load(Ordering::Relaxed)
+        || !PLAYER_FIRE_INPUT.load(Ordering::Relaxed)
+        || !is_canonical_user_ptr(aim_ctrl)
+    {
+        return real;
+    }
+    // SAFETY: `aim_ctrl + 8` is `CPed*` (verified at `0x14089ED40`).
+    let ped = unsafe { rd::<usize>(aim_ctrl + 8) };
+    if ped != 0 && ped == PLAYER.load(Ordering::Relaxed) && in_vehicle(ped) {
+        TRIGGER_AXIS_BRIDGED.fetch_add(1, Ordering::Relaxed);
+        return 1.0;
     }
     real
 }

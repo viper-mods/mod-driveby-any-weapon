@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.3-beta.14
+
+- **Fixed: Motorcycle (`vtype=7`) Uzis, SMGs, and machine guns firing single-shot like a pistol (`GetFireTriggerAxis` `0x14089ED30`):**
+  - `v0.3.3-beta.13` confirmed native motorcycle firing & recoil worked for shotguns (`a2=126`,
+    `ai=0/1947`, `s2=1`), while full-auto weapons (Uzis, SMGs, machine guns) still fired
+    single-shot like a semi-auto pistol.
+  - Disassembly of the 5 callers of `GetFireTriggerAxis` (`0x14089ED30`) revealed that the weapon's
+    own continuous-trigger controller (`0x142C81146`) and trigger-pressure query (`0x142C7D4B3`)
+    call `GetFireTriggerAxis` directly (bypassing `IsPlayerFiringInVehicle` `0x14089F280`). On
+    motorcycles (`vtype=7`), `GetFireTriggerAxis` reads `GetVehFireControl(7)` (`0xA3`) and returns
+    `0.0`, causing full-auto weapons to see the trigger as released after every shot.
+  - Added a player-only, in-vehicle-only detour on `GetFireTriggerAxis` (`0x14089ED30`, 16-byte
+    verified prologue, zero RIP-relative bytes) returning `1.0` while `PLAYER_FIRE_INPUT` is held.
+
 ## v0.3.3-beta.13
 
 - **Fixed: Motorcycle (`vtype=7`) native firing + gun recoil animation (`IsPlayerAimingInVehicleRaw` `0x14089F3F0` & `CanFireInner` `0x1446CF9F0`):**
