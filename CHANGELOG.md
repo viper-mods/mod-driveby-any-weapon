@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.3.3-beta.13
+
+- **Fixed: Motorcycle (`vtype=7`) native firing + gun recoil animation (`IsPlayerAimingInVehicleRaw` `0x14089F3F0` & `CanFireInner` `0x1446CF9F0`):**
+  - `v0.3.3-beta.12` achieved the motorcycle aiming breakthrough: `s2=1`, `cds=0/336`, `cdd=0/58`,
+    `ai=80/1563`, `fi=32` — the rider lifted their right arm off the handlebars and aimed the gun
+    one-handed, yet `CTaskAimGunVehicleDriveBy` did not enter `State_3_Fire` (so fallback spawned
+    bullets without native gun recoil/muzzle flash).
+  - Disassembly revealed two remaining gates on motorcycles:
+    1. `CPlayerPedTargeting::Update` (`0x14089E410` -> `0x14089E41E`) calls `IsPlayerAimingInVehicleRaw`
+       (`0x14089F3F0`) directly (bypassing `IsPlayerAimingInVehicle` `0x14089E730`), leaving
+       `[aim_ctrl + 0xCB3] & 2` and `[aim_ctrl + 0xCB2] & 0x10` cleared on `vtype=7`.
+    2. `CTaskAimGunVehicleDriveBy::CanFireInner` (`0x1446CF9F0`) gates `State_2_Aim -> State_3_Fire`
+       and blocks with `0x1E0` (`0x140D1C240` inline 2H check at `0x140D1C2B0`) or `0x1C5` (seat flag
+       `+0x35 & 0x10`).
+  - Added player-only, in-vehicle-only detours on `IsPlayerAimingInVehicleRaw` (`0x14089F3F0`,
+    14-byte verified prologue) and `CanFireInner` (`0x1446CF9F0`, 15-byte verified prologue,
+    unblocking `0x1C5`/`0x1E0 -> 1` while preserving `0x1DF` out-of-ammo).
+
 ## v0.3.3-beta.12
 
 - **Fixed: Motorcycle (`vtype=7`) `IsPlayerAimingInVehicle` (`0x14089E730`) reading wrong aim control (`[control + 0x2CD8]` vs car `[control + 0x2EEC]`):**
