@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Drive-By Any Weapon Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; padding: 2px; }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 10px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .toggle-copy strong { display: block; font-size: 12.5px; font-weight: 600; }
+  .toggle-copy span { display: block; font-size: 11.5px; color: var(--text-dim); margin-top: 2px; }
+  .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; flex-shrink: 0; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .track {
+    width: 38px; height: 21px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-hi);
+    position: relative;
+    transition: background 0.18s ease;
+  }
+  .thumb {
+    position: absolute; top: 2px; left: 2px;
+    width: 15px; height: 15px; border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .switch input:checked + .track {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    border-color: transparent;
+  }
+  .switch input:checked + .track .thumb { transform: translateX(17px); }
+  .bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .status { font-size: 12px; color: var(--green); min-height: 16px; }
+  button {
+    padding: 7px 15px;
+    border-radius: 8px;
+    border: 0;
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    color: #fff;
+    font-weight: 600;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  button:hover { filter: brightness(1.08); }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="card">
+    <div class="section-title">Drive-By Behavior</div>
+    <div class="toggle-row">
+      <div class="toggle-copy">
+        <strong>Enable Drive-By Any Weapon</strong>
+        <span>Allow rifles, shotguns, SMGs, snipers, and launchers to aim and fire natively from cars and motorcycles.</span>
+      </div>
+      <label class="switch">
+        <input id="enabled" type="checkbox" checked />
+        <span class="track"><span class="thumb"></span></span>
+      </label>
+    </div>
+    <div class="toggle-row">
+      <div class="toggle-copy">
+        <strong>Require Equip Before Firing</strong>
+        <span>Start holstered when entering a vehicle so pressing RB won't auto-draw or shoot until you explicitly equip a weapon (X / Square / Tab / scroll wheel or the mod menu).</span>
+      </div>
+      <label class="switch">
+        <input id="require_equip_before_fire" type="checkbox" />
+        <span class="track"><span class="thumb"></span></span>
+      </label>
+    </div>
+    <div class="toggle-row">
+      <div class="toggle-copy">
+        <strong>Show Aim Reticle</strong>
+        <span>Display the customizable screen-center aiming reticle while armed in a vehicle.</span>
+      </div>
+      <label class="switch">
+        <input id="show_reticle" type="checkbox" checked />
+        <span class="track"><span class="thumb"></span></span>
+      </label>
+    </div>
+  </div>
+  <div class="bar">
+    <span id="status" class="status"></span>
+    <button id="save">Save Settings</button>
+  </div>
+</div>
+<script>
+  const enabledEl = document.getElementById("enabled");
+  const reqEquipEl = document.getElementById("require_equip_before_fire");
+  const reticleEl = document.getElementById("show_reticle");
+  const statusEl = document.getElementById("status");
+  let cachedCfg = {};
+
+  function toBool(v, def) {
+    if (v === undefined || v === null || v === "") return def;
+    const s = String(v).trim().toLowerCase();
+    return s === "true" || s === "1" || s === "yes" || s === "on";
+  }
+
+  async function load() {
+    if (!window.viperMod) return;
+    cachedCfg = (await window.viperMod.getParsed()) || {};
+    const mod = cachedCfg.mod || {};
+    enabledEl.checked = toBool(mod.enabled, true);
+    reqEquipEl.checked = toBool(mod.require_equip_before_fire, false);
+    reticleEl.checked = toBool(mod.show_reticle, true);
+  }
+
+  document.getElementById("save").addEventListener("click", async () => {
+    if (!window.viperMod) return;
+    const next = Object.assign({}, cachedCfg);
+    next.mod = Object.assign({}, cachedCfg.mod || {}, {
+      enabled: enabledEl.checked ? "true" : "false",
+      require_equip_before_fire: reqEquipEl.checked ? "true" : "false",
+      show_reticle: reticleEl.checked ? "true" : "false",
+    });
+    await window.viperMod.saveParsed(next);
+    cachedCfg = next;
+    statusEl.textContent = "Saved!";
+    setTimeout(() => { statusEl.textContent = ""; }, 2000);
+  });
+
+  if (window.viperMod && window.viperMod.onConfig) {
+    window.viperMod.onConfig(load);
+  }
+  load();
+</script>
+</body>
+</html>
