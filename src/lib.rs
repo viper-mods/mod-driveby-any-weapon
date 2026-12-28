@@ -54,6 +54,9 @@ const CTRL_VEH_AIM: Control = Control::named("INPUT_VEH_AIM");
 const CTRL_VEH_PASSENGER_ATTACK: Control = Control::named("INPUT_VEH_PASSENGER_ATTACK");
 const CTRL_VEH_PASSENGER_AIM: Control = Control::named("INPUT_VEH_PASSENGER_AIM");
 const CTRL_VEH_GUN_TRIGGER: Control = Control::named("INPUT_VEH_GUN_TRIGGER");
+const CTRL_VEH_SELECT_NEXT_WEAPON: Control = Control::named("INPUT_VEH_SELECT_NEXT_WEAPON");
+const CTRL_VEH_SELECT_PREV_WEAPON: Control = Control::named("INPUT_VEH_SELECT_PREV_WEAPON");
+const CTRL_SELECT_WEAPON: Control = Control::named("INPUT_SELECT_WEAPON");
 const VK_LBUTTON: i32 = 0x01;
 
 // Verified GTA VI 1.0.2.1 native hashes for fallback firing on seats/bikes with no native drive-by clips.
@@ -156,6 +159,7 @@ impl ShootNatives {
 /// draw the drive-by weapon: the draw is refused while the enter animation plays.
 const DRAW_WINDOW_MS: u64 = 4000;
 const DRAW_RETRY_MS: u64 = 400;
+const HOLSTER_RETRY_MS: u64 = 200;
 
 const PAGE_MAIN: u32 = 0;
 const PAGE_OWNED_GROUPS: u32 = 1;
@@ -165,15 +169,16 @@ const PAGE_ALL_WEAPONS: u32 = 4;
 const PAGE_RETICLE_CAL: u32 = 5;
 
 const ROW_ENABLE: usize = 0;
-const ROW_NEXT: usize = 1;
-const ROW_PREV: usize = 2;
-const ROW_OWNED: usize = 3;
-const ROW_ALL: usize = 4;
-const ROW_SHOW_RETICLE: usize = 5;
-const ROW_RETICLE_SIZE: usize = 6;
-const ROW_RETICLE_STYLE: usize = 7;
-const ROW_RETICLE_COLOR: usize = 8;
-const ROW_RETICLE_CAL: usize = 9;
+const ROW_REQUIRE_EQUIP: usize = 1;
+const ROW_NEXT: usize = 2;
+const ROW_PREV: usize = 3;
+const ROW_OWNED: usize = 4;
+const ROW_ALL: usize = 5;
+const ROW_SHOW_RETICLE: usize = 6;
+const ROW_RETICLE_SIZE: usize = 7;
+const ROW_RETICLE_STYLE: usize = 8;
+const ROW_RETICLE_COLOR: usize = 9;
+const ROW_RETICLE_CAL: usize = 10;
 
 const CAL_ROW_X_DEC: usize = 0;
 const CAL_ROW_X_INC: usize = 1;
@@ -205,6 +210,17 @@ const RETICLE_COLORS: &[i32] = &[0xFFFFFF, 0x00E5FF, 0xFF3B3B, 0x39FF14, 0xFFE60
 
 struct State {
     enabled: bool,
+    /// When `true`, entering a vehicle starts holstered/unarmed and pressing RB/LB will NOT
+    /// auto-draw or fire a weapon until the player explicitly equips one in the vehicle
+    /// (via weapon cycle X/Square/Tab/scroll, weapon wheel, or the mod menu).
+    require_equip_before_fire: bool,
+    /// Whether the player has explicitly equipped a weapon during the current vehicle session.
+    veh_weapon_equipped: bool,
+    /// Waiting for an initial `select_weapon(UNARMED)` on vehicle entry to finish holstering a
+    /// weapon carried in from on foot.
+    veh_holster_pending: bool,
+    veh_holster_until_ms: u64,
+    last_holster_try_ms: u64,
     show_reticle: bool,
     reticle_size_idx: usize,
     reticle_style_idx: usize,
@@ -290,6 +306,11 @@ impl State {
     fn new() -> Self {
         Self {
             enabled: true,
+            require_equip_before_fire: false,
+            veh_weapon_equipped: false,
+            veh_holster_pending: false,
+            veh_holster_until_ms: 0,
+            last_holster_try_ms: 0,
             show_reticle: true,
             reticle_size_idx: 2,  // Large (36px)
             reticle_style_idx: 0, // Circle + Dot
@@ -414,6 +435,9 @@ impl State {
                 let _ = me.select_weapon(w);
             }
             if me.vehicle().ok().flatten().is_some() {
+                self.veh_holster_pending = false;
+                self.veh_holster_until_ms = 0;
+                self.veh_weapon_equipped = true;
                 self.draw_until_ms = viper_rt::sys::now_ms() + DRAW_WINDOW_MS;
             }
         }
@@ -580,6 +604,12 @@ impl State {
                     || controls::pressed(g, CTRL_VEH_PASSENGER_AIM)))
     }
 
+    fn equip_weapon_button_down(g: &Game<'_>) -> bool {
+        controls::pressed(g, CTRL_VEH_SELECT_NEXT_WEAPON)
+            || controls::pressed(g, CTRL_VEH_SELECT_PREV_WEAPON)
+            || controls::pressed(g, CTRL_SELECT_WEAPON)
+    }
+
     /// Cached O(1) firearm + catalog-index lookup for the weapon currently in the player's hand.
     fn cached_weapon_meta(&mut self, g: &Game<'_>, me: &Ped<'_>, w: Weapon) -> (bool, Option<usize>) {
         if let Some((cw, is_fa, idx)) = self.cached_weapon_info {
@@ -691,6 +721,10 @@ impl State {
         self.last_veh_addr = 0;
         self.entered_veh_ms = 0;
         self.draw_until_ms = 0;
+        self.veh_weapon_equipped = false;
+        self.veh_holster_pending = false;
+        self.veh_holster_until_ms = 0;
+        self.last_holster_try_ms = 0;
         self.fire_latched = false;
         self.fire_hold_start_ms = 0;
         self.last_fallback_shot_ms = 0;
@@ -748,15 +782,36 @@ impl State {
             self.was_in_vehicle = true;
             self.last_veh_addr = veh_addr;
             self.entered_veh_ms = now;
+            self.veh_weapon_equipped = false;
             self.fire_latched = false;
             self.fire_hold_start_ms = 0;
             self.last_fallback_shot_ms = 0;
             self.last_native_seen_at_ms = 0;
-            // Getting in with a gun out (the game puts away any gun without drive-by animations
-            // for the seat) or with a drive-by weapon picked in the menu: draw it. Otherwise empty
-            // hands stay empty until the drive-by button is pressed.
-            if self.held_on_foot.is_some() || self.selected_owned(g, &me).is_some() {
-                self.draw_until_ms = now + DRAW_WINDOW_MS;
+            if self.require_equip_before_fire {
+                // Start holstered/unarmed in vehicles so pressing RB (handbrake/attack) never
+                // accidentally fires a gun until the player explicitly equips one.
+                self.draw_until_ms = 0;
+                if held.is_some() || self.held_on_foot.is_some() {
+                    self.veh_holster_pending = true;
+                    self.veh_holster_until_ms = now + DRAW_WINDOW_MS;
+                    self.last_holster_try_ms = 0;
+                } else {
+                    self.veh_holster_pending = false;
+                    self.veh_holster_until_ms = 0;
+                }
+            } else {
+                self.veh_holster_pending = false;
+                self.veh_holster_until_ms = 0;
+                // Getting in with a gun out (the game puts away any gun without drive-by animations
+                // for the seat) or with a drive-by weapon picked in the menu: draw it. Otherwise empty
+                // hands stay empty until the drive-by button is pressed.
+                if should_auto_draw_on_vehicle_entry(
+                    false,
+                    self.held_on_foot.is_some(),
+                    self.selected_owned(g, &me).is_some(),
+                ) {
+                    self.draw_until_ms = now + DRAW_WINDOW_MS;
+                }
             }
         }
 
@@ -766,8 +821,52 @@ impl State {
             .flatten()
             .is_some_and(|d| d.entity().address() == me.entity().address());
 
-        if !self.menu_open && held.is_none() {
-            if Self::driveby_button_down(g, driver) {
+        if self.require_equip_before_fire {
+            if !self.menu_open && Self::equip_weapon_button_down(g) {
+                self.veh_holster_pending = false;
+                self.veh_holster_until_ms = 0;
+                if held.is_some() {
+                    self.veh_weapon_equipped = true;
+                }
+            }
+            if self.veh_holster_pending {
+                if held.is_none() {
+                    self.veh_holster_pending = false;
+                    self.veh_holster_until_ms = 0;
+                    self.held_on_foot = None;
+                } else if now < self.veh_holster_until_ms {
+                    if self.last_holster_try_ms == 0
+                        || now.saturating_sub(self.last_holster_try_ms) >= HOLSTER_RETRY_MS
+                    {
+                        self.last_holster_try_ms = now;
+                        let _ = me.select_weapon(UNARMED);
+                    }
+                } else {
+                    self.veh_holster_pending = false;
+                    self.veh_holster_until_ms = 0;
+                }
+            } else if held.is_some() {
+                self.veh_weapon_equipped = true;
+                self.draw_until_ms = 0;
+                self.held_on_foot = None;
+            } else {
+                self.veh_weapon_equipped = false;
+            }
+            // If the player explicitly picked a weapon from the mod menu while seated, allow the
+            // draw window to finish equipping it.
+            if !self.menu_open
+                && held.is_none()
+                && self.veh_weapon_equipped
+                && now < self.draw_until_ms
+                && now.saturating_sub(self.last_draw_try_ms) >= DRAW_RETRY_MS
+            {
+                self.last_draw_try_ms = now;
+                if let Some(w) = self.driveby_weapon(g, &me) {
+                    let _ = me.select_weapon(w);
+                }
+            }
+        } else if !self.menu_open && held.is_none() {
+            if should_auto_draw_on_driveby_button(false, Self::driveby_button_down(g, driver)) {
                 self.draw_until_ms = now + DRAW_WINDOW_MS;
             }
             if now < self.draw_until_ms && now.saturating_sub(self.last_draw_try_ms) >= DRAW_RETRY_MS {
@@ -983,7 +1082,14 @@ impl State {
         // Seamless fallback firing for motorcycles/bikes and any seat whose clip table has no
         // drive-by clips (where `DriveBy_HasSeatClips` had to be overridden so the gun stays in
         // hand, yet `Ped_HasUsableDriveByGun` / `TaskAimGunVehicleDriveBy` still cannot fire).
-        if let (Some(w), Some((true, catalog_idx))) = (held, held_meta) {
+        let can_fire_in_veh = should_allow_vehicle_firing(
+            self.require_equip_before_fire,
+            self.veh_weapon_equipped,
+            self.veh_holster_pending,
+            held_is_firearm == Some(true),
+        );
+        if can_fire_in_veh {
+          if let (Some(w), Some((true, catalog_idx))) = (held, held_meta) {
             let seat_override_active =
                 hook::is_seat_override_active(hook::last_seat_override_ms(), self.entered_veh_ms);
             let aim_held = !self.menu_open
@@ -1112,12 +1218,16 @@ impl State {
                     }
                 }
             }
+          }
         } else {
             self.fire_latched = false;
             self.fire_hold_start_ms = 0;
             hook::set_player_driveby_input(false, false);
         }
-        self.sync_reticle(g, self.show_reticle);
+        let show_reticle_now = self.show_reticle
+            && (!self.require_equip_before_fire
+                || (self.veh_weapon_equipped && !self.veh_holster_pending && held.is_some()));
+        self.sync_reticle(g, show_reticle_now);
     }
 }
 
@@ -1141,6 +1251,8 @@ impl DriveByMenu {
         let rows = alloc::vec![
             Row::toggle("Drive-By Any Weapon", st.enabled)
                 .description("The game's own drive-by with rifles, shotguns, snipers and launchers too"),
+            Row::toggle("Require Equip Before Firing", st.require_equip_before_fire)
+                .description("Start holstered in vehicles so RB won't draw/shoot until you equip a gun (X/Square/Tab/scroll or menu)"),
             Row::action("Next Owned Drive-By Weapon")
                 .description("Cycles forward through all weapons in your inventory"),
             Row::action("Previous Owned Drive-By Weapon")
@@ -1293,10 +1405,42 @@ impl MenuHandler for DriveByMenu {
                     }
                 }
                 let _ = g.store().set("driveby.enabled", on);
+                let _ = g.settings().set("enabled", on);
+                let _ = g.settings().save();
                 let _ = g.notify(if on {
                     "Drive-By Any Weapon: ON"
                 } else {
                     "Drive-By Any Weapon: OFF"
+                });
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_REQUIRE_EQUIP,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.require_equip_before_fire = on;
+                    if on {
+                        let currently_holding = g
+                            .player()
+                            .ok()
+                            .and_then(|p| p.weapon_in_hand().ok().flatten())
+                            .is_some_and(State::is_real_weapon);
+                        st.veh_weapon_equipped = currently_holding;
+                        st.veh_holster_pending = false;
+                        st.draw_until_ms = 0;
+                    } else {
+                        st.veh_holster_pending = false;
+                    }
+                }
+                let _ = g.store().set("driveby.require_equip_before_fire", on);
+                let _ = g.settings().set("require_equip_before_fire", on);
+                let _ = g.settings().save();
+                let _ = g.notify(if on {
+                    "Require Equip Before Firing: ON (vehicles start holstered)"
+                } else {
+                    "Require Equip Before Firing: OFF"
                 });
             }
             Event::Selected {
@@ -1493,14 +1637,54 @@ impl MenuHandler for DriveByMenu {
 fn register(m: &mut Mod) {
     let state = Rc::new(RefCell::new(State::new()));
     let probe_on = m.setting_bool("probe_controls").unwrap_or(false);
+    let toml_enabled = m.setting_bool("enabled");
+    let toml_require_equip = m.setting_bool("require_equip_before_fire");
+    let toml_show_reticle = m.setting_bool("show_reticle");
 
     let s_start = Rc::clone(&state);
     m.on_start(move |g| {
         {
             let mut st = s_start.borrow_mut();
             let store = g.store();
-            st.enabled = store.get_bool("driveby.enabled").unwrap_or(true);
-            st.show_reticle = store.get_bool("driveby.show_reticle").unwrap_or(true);
+            let last_toml_enabled = store.get_bool("driveby.toml_enabled");
+            st.enabled = resolve_toml_bool_setting(
+                toml_enabled,
+                last_toml_enabled,
+                store.get_bool("driveby.enabled"),
+                true,
+            );
+            if let Some(v) = toml_enabled {
+                if last_toml_enabled != Some(v) {
+                    let _ = store.set("driveby.toml_enabled", v);
+                    let _ = store.set("driveby.enabled", v);
+                }
+            }
+            let last_toml_req = store.get_bool("driveby.toml_require_equip_before_fire");
+            st.require_equip_before_fire = resolve_toml_bool_setting(
+                toml_require_equip,
+                last_toml_req,
+                store.get_bool("driveby.require_equip_before_fire"),
+                false,
+            );
+            if let Some(v) = toml_require_equip {
+                if last_toml_req != Some(v) {
+                    let _ = store.set("driveby.toml_require_equip_before_fire", v);
+                    let _ = store.set("driveby.require_equip_before_fire", v);
+                }
+            }
+            let last_toml_ret = store.get_bool("driveby.toml_show_reticle");
+            st.show_reticle = resolve_toml_bool_setting(
+                toml_show_reticle,
+                last_toml_ret,
+                store.get_bool("driveby.show_reticle"),
+                true,
+            );
+            if let Some(v) = toml_show_reticle {
+                if last_toml_ret != Some(v) {
+                    let _ = store.set("driveby.toml_show_reticle", v);
+                    let _ = store.set("driveby.show_reticle", v);
+                }
+            }
             if let Some(ox) = store.get_i64("driveby.reticle_offset_x") {
                 st.reticle_offset_x = (ox as i32).clamp(RETICLE_OFFSET_MIN, RETICLE_OFFSET_MAX);
             }
@@ -1586,6 +1770,67 @@ fn register(m: &mut Mod) {
 
     let s_menu = Rc::clone(&state);
     m.mod_menu(DriveByMenu { state: s_menu });
+}
+
+/// Pure decision for whether entering a vehicle should automatically draw a drive-by weapon.
+/// When `require_equip_before_fire` is `true`, vehicles always start holstered/unarmed.
+pub const fn should_auto_draw_on_vehicle_entry(
+    require_equip_before_fire: bool,
+    has_foot_weapon: bool,
+    has_selected_weapon: bool,
+) -> bool {
+    if require_equip_before_fire {
+        return false;
+    }
+    has_foot_weapon || has_selected_weapon
+}
+
+/// Pure decision for whether pressing the drive-by aim/attack button (`RB`/`LB`) while empty-handed
+/// should auto-draw a weapon. Disabled when `require_equip_before_fire` is `true` so pressing RB
+/// never accidentally draws and fires a gun.
+pub const fn should_auto_draw_on_driveby_button(
+    require_equip_before_fire: bool,
+    driveby_button_down: bool,
+) -> bool {
+    !require_equip_before_fire && driveby_button_down
+}
+
+/// Pure decision for whether in-vehicle firing (input bridging + fallback shooting) is allowed.
+pub const fn should_allow_vehicle_firing(
+    require_equip_before_fire: bool,
+    veh_weapon_equipped: bool,
+    veh_holster_pending: bool,
+    has_held_firearm: bool,
+) -> bool {
+    if !has_held_firearm {
+        return false;
+    }
+    if !require_equip_before_fire {
+        return true;
+    }
+    veh_weapon_equipped && !veh_holster_pending
+}
+
+/// Pure precedence helper combining Launcher TOML settings (`mods/<stem>.toml`) with in-game
+/// persisted store values: if the TOML value changed since last launch, TOML wins; otherwise the
+/// in-game persisted store value wins.
+pub const fn resolve_toml_bool_setting(
+    toml_val: Option<bool>,
+    last_toml_val: Option<bool>,
+    stored_val: Option<bool>,
+    default: bool,
+) -> bool {
+    match (toml_val, last_toml_val) {
+        (Some(v), Some(prev)) if v != prev => v,
+        (Some(v), None) => v,
+        _ => match stored_val {
+            Some(s) => s,
+            None => match toml_val {
+                Some(v) => v,
+                None => default,
+            },
+        },
+    }
 }
 
 /// Pure decision for whether the drive-by animation borrow hook should be enabled:
@@ -2097,5 +2342,42 @@ mod tests {
         assert!(!hook::should_force_move_gun_anim(true, 0, true, 0));
         assert!(!hook::should_force_move_gun_anim(true, 1, false, 0));
         assert!(!hook::should_force_move_gun_anim(false, 1, true, 0));
+    }
+
+    #[test]
+    fn require_equip_before_fire_prevents_auto_draw_and_accidental_rb_shots() {
+        // Default OFF: preserves auto-draw on entry (with foot or menu weapon) and on RB/LB press.
+        assert!(should_auto_draw_on_vehicle_entry(false, true, false));
+        assert!(should_auto_draw_on_vehicle_entry(false, false, true));
+        assert!(!should_auto_draw_on_vehicle_entry(false, false, false));
+        assert!(should_auto_draw_on_driveby_button(false, true));
+        assert!(!should_auto_draw_on_driveby_button(false, false));
+        assert!(should_allow_vehicle_firing(false, false, true, true));
+        assert!(!should_allow_vehicle_firing(false, true, false, false));
+
+        // Safety ON: never auto-draw on entry or RB/LB press; must explicitly equip first.
+        assert!(!should_auto_draw_on_vehicle_entry(true, true, true));
+        assert!(!should_auto_draw_on_driveby_button(true, true));
+        // Before equipping or while initial holster is pending: firing is blocked.
+        assert!(!should_allow_vehicle_firing(true, false, false, true));
+        assert!(!should_allow_vehicle_firing(true, true, true, true));
+        // Once explicitly equipped and not holstering, holding a firearm allows firing.
+        assert!(should_allow_vehicle_firing(true, true, false, true));
+        assert!(!should_allow_vehicle_firing(true, true, false, false));
+    }
+
+    #[test]
+    fn toml_bool_setting_resolution_honors_launcher_edits_and_ingame_toggles() {
+        // Fresh install, nothing set: default.
+        assert!(!resolve_toml_bool_setting(None, None, None, false));
+        assert!(resolve_toml_bool_setting(None, None, None, true));
+        // First time Launcher UI sets true: adopts true even if store had false.
+        assert!(resolve_toml_bool_setting(Some(true), None, Some(false), false));
+        // Launcher TOML unchanged since last launch, user toggled OFF in-game: store wins.
+        assert!(!resolve_toml_bool_setting(Some(true), Some(true), Some(false), false));
+        // User later edits Launcher UI from true -> false: TOML change wins.
+        assert!(!resolve_toml_bool_setting(Some(false), Some(true), Some(true), false));
+        // User later edits Launcher UI from false -> true: TOML change wins.
+        assert!(resolve_toml_bool_setting(Some(true), Some(false), Some(false), false));
     }
 }

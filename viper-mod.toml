@@ -1,7 +1,8 @@
 # What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
 id = "driveby-any-weapon"
 dll = "viper_driveby_any_weapon.dll"
+ui = "viper_driveby_any_weapon.ui.html"
 name = "Drive-By Any Weapon"
-description = "The game's own drive-by with any gun: rifles, shotguns, snipers, launchers, SMGs and pistols. The gun stays in your hand in the car and the game aims and fires it (its own ammo and damage), using the pistol drive-by animation for guns the game has none for, instead of the empty-handed middle finger. Aim or shoot from a car with empty hands to draw your drive-by weapon (picked in the menu, else the gun you got in with). Optional screen-centre reticle (size, style, color, X/Y calibration)."
+description = "The game's own drive-by with any gun: rifles, shotguns, snipers, launchers, SMGs and pistols in both cars and motorcycles. Includes an optional Require Equip Before Firing safety toggle (start holstered so RB won't accidentally draw/shoot until you equip a weapon) and a customizable screen-centre aim reticle (size, style, color, X/Y calibration)."
 license = "GPL-3.0-or-later"
 abi = 2

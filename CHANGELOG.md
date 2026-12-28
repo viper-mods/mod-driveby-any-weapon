@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.3.4
+
+- **Added: "Require Equip Before Firing" safety toggle (`require_equip_before_fire`, default `false`):**
+  - When enabled (in-game Mod Menu, `mods/viper_driveby_any_weapon.toml` under `[mod]`, or the
+    VIper Launcher Settings UI), entering a vehicle starts holstered/unarmed and pressing `RB`
+    (`INPUT_VEH_ATTACK`) / `LB` (`INPUT_VEH_AIM`) will NOT auto-draw or accidentally fire a weapon
+    until you explicitly equip one in the vehicle (`X` / `Square` / `Tab` / scroll wheel or the mod
+    menu).
+  - While holstered in this mode, the aim reticle stays hidden until a weapon is equipped.
+- **Added: VIper Launcher Configuration UI (`viper_driveby_any_weapon.ui.html`)** for toggling
+  `enabled`, `require_equip_before_fire`, and `show_reticle` directly from the Installed Mods tab.
+
+## v0.3.4-beta.1
+
+- **Added: "Require Equip Before Firing" safety toggle (`require_equip_before_fire`, default `false`):**
+  - When enabled (in-game Mod Menu, `mods/viper_driveby_any_weapon.toml` under `[mod]`, or the new
+    VIper Launcher configuration page `viper_driveby_any_weapon.ui.html`), entering a vehicle starts
+    holstered/unarmed and pressing `RB` (`INPUT_VEH_ATTACK`) / `LB` (`INPUT_VEH_AIM`) will NOT
+    auto-draw or accidentally fire a weapon until you explicitly equip one in the vehicle (via
+    `X` / `Square` / `Tab` / scroll wheel `INPUT_VEH_SELECT_NEXT_WEAPON`, weapon wheel, or the mod
+    menu).
+  - While holstered in this mode, the aim reticle also stays hidden until you equip a weapon, giving
+    instant visual feedback that the safety is on.
+- **Added: VIper Launcher Configuration UI (`viper_driveby_any_weapon.ui.html`)** for toggling
+  `enabled`, `require_equip_before_fire`, and `show_reticle` directly from the Installed Mods tab.
+
 ## v0.3.3
 
 - **Native drive-by aiming, firing, recoil, and muzzle flash animations in cars AND motorcycles for all firearms (rifles, shotguns, SMGs, Uzis, machine guns, snipers, launchers):**
